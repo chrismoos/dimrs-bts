@@ -1,0 +1,15 @@
+[package]
+name = "dimrs-dsp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Generic DSP primitives used by the iDEN receiver: NCO, FIR, resampling, RRC design, spectral estimates."
+
+[dependencies]
+num-complex.workspace = true
+rustfft.workspace = true
+
+[lints]
+workspace = true

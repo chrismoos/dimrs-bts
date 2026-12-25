@@ -1,0 +1,20 @@
+import {spawn} from 'node:child_process';
+import {mkdtemp,copyFile,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join,resolve} from 'node:path';
+import {fileURLToPath} from 'node:url';
+
+const binary=process.env.IDEN_TEST_BINARY;
+if(!binary)throw new Error('IDEN_TEST_BINARY must name a release-mode dimrs-bts executable.');
+const address=new URL(process.env.IDEN_TEST_URL||'http://127.0.0.1:8082');
+if(address.hostname!=='127.0.0.1'||!address.port)throw new Error('The test server requires a loopback URL with an explicit port.');
+const directory=await mkdtemp(join(tmpdir(),'iden-browser-'));
+const config=join(directory,'bts.yaml');
+await copyFile(fileURLToPath(new URL('../../crates/dimrs-bts/tests/data/bts.example.yaml',import.meta.url)),config);
+const child=spawn(resolve(binary),['--config',config,'--serve-only','--web-listen',address.host,'--state-db',join(directory,'state.sqlite')],{cwd:directory,stdio:'inherit'});
+let stopping=false;
+const stop=()=>{if(!stopping){stopping=true;child.kill('SIGTERM');}};
+process.once('SIGTERM',stop);
+process.once('SIGINT',stop);
+child.once('error',async error=>{console.error(error);await rm(directory,{recursive:true,force:true});process.exitCode=1;});
+child.once('exit',async code=>{await rm(directory,{recursive:true,force:true});process.exitCode=stopping?0:(code??1);});

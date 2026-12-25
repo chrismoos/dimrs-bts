@@ -1,0 +1,26 @@
+[package]
+name = "dimrs-rx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "iDEN receiver runtime: carrier slicing, per-carrier workers, radio input, events and metrics."
+
+[dependencies]
+dimrs-dsp = { path = "../dimrs-dsp" }
+dimrs-phy = { path = "../dimrs-phy" }
+dimrs-coding = { path = "../dimrs-coding" }
+dimrs-l2 = { path = "../dimrs-l2" }
+dimrs-l3 = { path = "../dimrs-l3" }
+sdr-hal.workspace = true
+num-complex.workspace = true
+log.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

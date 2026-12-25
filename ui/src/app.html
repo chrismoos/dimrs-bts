@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <script>
+    addEventListener('unhandledrejection', event => {
+      const root = document.querySelector('[data-svelterust-root]');
+      if (!root || root.childElementCount) return;
+      const title = document.createElement('h1');
+      title.textContent = 'DIMRS console could not start';
+      const detail = document.createElement('pre');
+      detail.textContent = String(event.reason);
+      const retry = document.createElement('button');
+      retry.textContent = 'Reload console';
+      retry.onclick = () => location.reload();
+      root.replaceChildren(title, detail, retry);
+    });
+  </script>
+  %sveltekit.head%
+</head>
+<body><div style="display: contents">%sveltekit.body%</div></body>
+</html>

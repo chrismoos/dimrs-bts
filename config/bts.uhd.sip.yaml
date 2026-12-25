@@ -1,0 +1,51 @@
+radio:
+  kind: uhd
+  device: "type=b200"
+  channel: 0
+  antenna: TX/RX
+  rx_antenna: RX2
+  tx_gain_db: 50.0
+  rx_gain_db: 20.0
+  master_clock_rate: 25600000
+  clock_source: internal
+  time_source: internal
+  sample_rate_hz: 800000
+  tx_lo_offset_hz: 100000
+
+cell:
+  carrier: 788
+  color_code: 4
+  mcc: 316
+  ndc: 1
+  cell_id: 48
+  operator_codes: [5]
+
+registration:
+  allow_unknown: true
+  request_imei: false
+  group_ids: [1]
+
+sip:
+  enabled: true
+  listen_addr: "192.0.2.10:5060"
+  request_uri_template: "sip:{called}@sip.example.com:5060"
+  from_domain: "sip.example.com"
+  rtp_listen_addr: "192.0.2.10"
+  # Behind NAT, set rtp_advertise_addr to the public address and forward ports 16000 to 16031.
+  # rtp_advertise_addr: "203.0.113.10"
+  auth:
+    username: "YOUR_AUTH_USERNAME"
+    password: "YOUR_AUTH_PASSWORD"
+  registration:
+    registrar_uri: "sip:sip.example.com:5060"
+    from_uri: "sip:YOUR_ACCOUNT@sip.example.com"
+    contact_user: "YOUR_ACCOUNT"
+  # Calls to these numbers join the talkgroup given as the value.
+  inbound_talkgroups:
+    "333333": 1
+
+dispatch:
+  forward_speech: true
+
+log:
+  level: info

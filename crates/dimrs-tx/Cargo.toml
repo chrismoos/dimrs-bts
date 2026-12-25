@@ -1,0 +1,22 @@
+[package]
+name = "dimrs-tx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "iDEN downlink transmitter: full-outbound slot assembly and the four-sub-carrier modulator."
+
+[dependencies]
+dimrs-coding = { path = "../dimrs-coding" }
+dimrs-dsp = { path = "../dimrs-dsp" }
+dimrs-l2 = { path = "../dimrs-l2" }
+dimrs-phy = { path = "../dimrs-phy" }
+num-complex.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+dimrs-rx = { path = "../dimrs-rx" }
+
+[lints]
+workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "dimrs-phy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "iDEN layer 1: sub-carrier channelizer, timing, slot sync, reference tables, equalizer."
+
+[dependencies]
+dimrs-dsp = { path = "../dimrs-dsp" }
+dimrs-coding = { path = "../dimrs-coding" }
+num-complex.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

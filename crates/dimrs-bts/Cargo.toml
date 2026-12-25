@@ -1,0 +1,73 @@
+[package]
+name = "dimrs-bts"
+default-run = "dimrs-bts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "iDEN base station runtime: configuration, slot clock, downlink scheduler, uplink receiver, random-access control and triggered I/Q capture."
+
+[features]
+default = []
+sip-backend = ["dep:cdma-voice-gw"]
+uhd-backend = ["sdr-hal/uhd-backend"]
+lime-backend = ["sdr-hal/lime-backend"]
+bladerf-backend = ["sdr-hal/bladerf-backend"]
+soapy-backend = ["sdr-hal/soapy-backend"]
+network-backend = ["sdr-hal/network-backend"]
+
+[dependencies]
+smpp-core.workspace = true
+interconnect-ptt.workspace = true
+uuid.workspace = true
+cdma-voice-gw = { workspace = true, optional = true }
+chrono.workspace = true
+dimrs-dsp = { path = "../dimrs-dsp" }
+dimrs-coding = { path = "../dimrs-coding" }
+dimrs-vocoder = { path = "../dimrs-vocoder" }
+dimrs-l2 = { path = "../dimrs-l2" }
+dimrs-l3 = { path = "../dimrs-l3" }
+dimrs-phy = { path = "../dimrs-phy" }
+dimrs-rx = { path = "../dimrs-rx" }
+dimrs-tx = { path = "../dimrs-tx" }
+sdr-hal = { workspace = true, features = ["config", "file", "memory"] }
+clap.workspace = true
+crossbeam-channel.workspace = true
+crossbeam-queue.workspace = true
+env_logger.workspace = true
+hound.workspace = true
+log.workspace = true
+num-complex.workspace = true
+rustfft.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+signal-hook.workspace = true
+thiserror.workspace = true
+
+rusqlite.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+tonic-web.workspace = true
+prost.workspace = true
+prost-types.workspace = true
+axum.workspace = true
+svelterust = { git = "https://github.com/chrismoos/svelterust.git", rev = "ac3f6ca7a0e020069dd73df93076f2a0732c51f7", default-features = false }
+tower.workspace = true
+tokio-util.workspace = true
+
+[build-dependencies]
+tonic-prost-build.workspace = true
+svelterust-build = { git = "https://github.com/chrismoos/svelterust.git", rev = "ac3f6ca7a0e020069dd73df93076f2a0732c51f7" }
+
+
+[[bin]]
+name = "dimrs-bts"
+path = "src/main.rs"
+
+[lints]
+workspace = true

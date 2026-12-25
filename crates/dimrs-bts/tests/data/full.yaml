@@ -1,0 +1,97 @@
+voice_codec: vselp_8000
+
+# Every key stated explicitly, with the values the code defaults to where a default exists.
+# Tests edit this text, so keep the lines they replace.
+
+radio:
+  # `kind` and the fields under it are sdr-hal's own radio configuration.
+  #   file_output  path                                   (transmit only, writes a WAV)
+  #   noop         -                                      (drops transmit, receives silence)
+  #   soapy        device, channel, antenna, tx_gain_db, rx_antenna, rx_gain_db
+  #   uhd          device, channel, antenna, tx_gain_db, master_clock_rate,
+  #                clock_source (internal | external | gpsdo), time_source,
+  #                rx_antenna, rx_gain_db
+  #   lime         device, channel, tx_antenna, tx_gain_db, rx_antenna, rx_gain_db
+  #   blade_rf     device, channel, tx_gain_db, rx_antenna, rx_gain_db
+  # Hardware backends need their feature enabled at build time, for example
+  #   cargo build -p dimrs-bts --features uhd-backend
+  kind: noop
+
+  # Rate handed to the radio in both directions. The modulator synthesizes at 100 kS/s and
+  # interpolates, so this must be at least 100000 and must give a whole number of samples in a
+  # 15 ms slot.
+  sample_rate_hz: 1000000
+  # Analog receive bandwidth. Defaults to sample_rate_hz.
+  rx_bandwidth_hz: 1000000
+  # Digital transmit level, dB below the modulator's unit output. At unity the waveform peaks at
+  # about 3.9 with an RMS of 1.36, so -13 dB puts the peak roughly 1 dB below full scale.
+  tx_level_db: -13.0
+
+# The default band plan is downlink 851.000 + 0.0125*N MHz. For a network that uses
+# 850.000 + 0.0125*N MHz, set downlink_base_hz to 850000000 and uplink_base_hz to 805000000.
+band_plan:
+  uplink_base_hz: 806000000
+  downlink_base_hz: 851000000
+
+cell:
+  carrier: 345
+  color_code: 4
+  mcc: 318
+  ndc: 95
+  # NDC digits, which decides whether a one-digit NDC goes out as `9` or `09`.
+  ndc_digits: 2
+  cell_id: 48
+  location_area:
+    interconnect: 50
+    dispatch: 63
+  service_area_id: 1
+  regional_network_code: 660
+  operator_codes: [160]
+  # operational | barred | not_used | isolated
+  status: operational
+  basic:
+    # watts_20 | watts_10 | watts_5 | watts_2 | watts_1 | milliwatts_500
+    pti_max: watts_5
+
+access:
+  barred_classes: []
+
+registration:
+  enabled: true
+  allow_unknown: true
+  request_imei: true
+  group_ids: [1]
+
+neighbors:
+  - color_code: 14
+    carrier: 701
+
+uplink:
+  window_ms: 90
+  phase_tolerance_slots: 0.04
+
+capture:
+  max_bytes: 1073741824
+  max_files: 200
+  dir: captures/bts
+  # random_access | assignment | always_uplink
+  triggers: [random_access, assignment, decode_failure]
+  # A burst trigger fires only after its whole uplink window has been recorded, so this must be
+  # at least uplink.window_ms or the burst that fired it is not in the file.
+  pre_ms: 300
+  post_ms: 500
+  # wav_f32 | wav_i16
+  format: wav_f32
+
+log:
+  level: info
+  # Per-slot trace, very verbose.
+  slots: false
+  # Print what the uplink receiver decodes.
+  decoded_slots: true
+
+sms_hub:
+  enabled: false
+
+dispatch:
+  forward_speech: true

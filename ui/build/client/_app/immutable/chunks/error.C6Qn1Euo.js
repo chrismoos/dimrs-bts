@@ -1,0 +1,1 @@
+import{E as e,H as t,L as n,Q as r,S as i,U as a,W as o,Z as s,i as c,w as l}from"./disclose-version.B4xucIMk.js";import"./legacy.BqrDdrSi.js";import{i as u}from"./state.svelte.DPVbKo-u.js";var d=e(`<h1> </h1> <p> </p>`,1);function f(e,f){r(f,!1),c();var p=d(),m=t(p),h=a(m,!0),g=o(m,2),_=a(g,!0);n(()=>{i(h,u.status),i(_,u.error?.message)}),l(e,p),s()}export{f as default};

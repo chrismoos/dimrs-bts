@@ -1,0 +1,33 @@
+radio:
+  kind: lime
+  device: ""
+  channel: 0
+  tx_antenna: BAND1
+  rx_antenna: LNAW
+  tx_gain_db: 40
+  rx_gain_db: 40
+  sample_rate_hz: 800000
+
+cell:
+  carrier: 788
+  color_code: 4
+  mcc: 316
+  ndc: 1
+  cell_id: 48
+  operator_codes: [5]
+
+registration:
+  allow_unknown: true
+  request_imei: true
+  group_ids: [1]
+
+dispatch:
+  forward_speech: true
+
+calls:
+  # Plays when a phone dials a number that no subscriber has.
+  unmatched_number_audio: assets/sample-sound.wav
+  unmatched_number_audio_loop: true
+
+log:
+  level: info

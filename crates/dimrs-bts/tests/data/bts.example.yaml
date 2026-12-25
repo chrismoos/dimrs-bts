@@ -1,0 +1,35 @@
+# Minimal cell configuration. The no-op radio transmits nothing, so this file starts safely
+# without hardware. Every other setting has a built-in default.
+
+radio:
+  # noop, file_output, uhd, network, soapy, lime or blade_rf. Hardware kinds need their build
+  # feature, for example --features uhd-backend.
+  kind: noop
+  sample_rate_hz: 1000000
+
+# Turns a carrier number into frequencies: downlink = downlink_base_hz + carrier * 12500.
+band_plan:
+  uplink_base_hz: 806000000
+  downlink_base_hz: 851000000
+
+cell:
+  carrier: 345
+  color_code: 4
+  # The network identity handsets look for.
+  mcc: 318
+  ndc: 95
+  operator_codes: [160]
+  cell_id: 48
+
+registration:
+  # Admit handsets that are not provisioned as subscribers.
+  allow_unknown: true
+  request_imei: true
+  group_ids: [1]
+
+dispatch:
+  # Relay handset speech to the other handsets in the group. Experimental.
+  forward_speech: true
+
+log:
+  level: info

@@ -1,0 +1,37 @@
+radio:
+  kind: uhd
+  device: "type=b200"
+  channel: 0
+  antenna: TX/RX
+  rx_antenna: RX2
+  tx_gain_db: 50.0
+  rx_gain_db: 20.0
+  master_clock_rate: 25600000
+  clock_source: internal
+  time_source: internal
+  sample_rate_hz: 800000
+  tx_lo_offset_hz: 100000
+
+cell:
+  carrier: 788
+  color_code: 4
+  mcc: 316
+  ndc: 1
+  cell_id: 48
+  operator_codes: [5]
+
+registration:
+  allow_unknown: true
+  request_imei: true
+  group_ids: [1]
+
+dispatch:
+  forward_speech: true
+
+calls:
+  # Plays when a phone dials a number that no subscriber has.
+  unmatched_number_audio: assets/sample-sound.wav
+  unmatched_number_audio_loop: true
+
+log:
+  level: info

@@ -1,0 +1,11 @@
+/target/
+/ui/node_modules/
+/ui/test-results/
+/ui/playwright-report/
+/ui/.svelterust/
+/state/
+/config/*.local.*
+*.local.yaml
+.DS_Store
+*.swp
+/captures/

@@ -1,0 +1,33 @@
+[package]
+name = "dimrs-tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Command-line tools for the iDEN receiver."
+
+[dependencies]
+dimrs-rx = { path = "../dimrs-rx" }
+dimrs-phy = { path = "../dimrs-phy" }
+dimrs-l2 = { path = "../dimrs-l2" }
+dimrs-l3 = { path = "../dimrs-l3" }
+dimrs-coding = { path = "../dimrs-coding" }
+dimrs-vocoder = { path = "../dimrs-vocoder" }
+hound.workspace = true
+sdr-hal.workspace = true
+num-complex.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "dimrs-decode"
+path = "src/bin/dimrs_decode.rs"
+
+[[bin]]
+name = "dimrs-voice"
+path = "src/bin/dimrs_voice.rs"

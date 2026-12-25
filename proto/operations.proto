@@ -1,0 +1,734 @@
+syntax = "proto3";
+package iden.operations.v1;
+import "google/protobuf/struct.proto";
+// Operations console API for one cell: subscribers, records, calls, SMS, dispatch and the hub.
+service Operations {
+  // Returns the hub connection state, the hub's groups and the local talkgroup mappings.
+  rpc GetHubTalkgroups(Empty) returns (HubTalkgroups);
+  // Saves the hub endpoint and site credential and connects, or disconnects when disabled.
+  rpc ConfigureHubTalkgroups(HubConnectionRequest) returns (HubTalkgroups);
+  // Adds, replaces or removes the mapping between a local talkgroup and a hub group.
+  rpc SetHubTalkgroupMapping(HubMapping) returns (HubTalkgroups);
+
+  // Returns capture storage use and the configured quota.
+  rpc GetCaptureUsage(Empty) returns (CaptureUsage);
+  // Returns one call, SMS, dispatch or capture record with a page of its state timeline.
+  rpc GetRecord(RecordRequest) returns (RecordDetail);
+  // Returns a page of records of one kind that match the query.
+  rpc ListRecords(RecordQuery) returns (RecordPage);
+  // Returns the current cell state, counters and recent activity.
+  rpc GetSnapshot(Empty) returns (Snapshot);
+  // Streams a snapshot each time the cell state is published.
+  rpc Watch(Empty) returns (stream Snapshot);
+  // Returns subscribers that have not been removed, newest first.
+  rpc ListSubscribers(DirectoryQuery) returns (SubscriberList);
+  // Creates a subscriber.
+  rpc CreateSubscriber(SubscriberWrite) returns (Subscriber);
+  // Updates a subscriber. Fails with ABORTED when expected_revision is not the stored revision.
+  rpc UpdateSubscriber(SubscriberWrite) returns (Subscriber);
+  // Removes a subscriber. Message history and phone associations remain.
+  rpc DeleteSubscriber(DeleteSubscriberRequest) returns (Empty);
+  // Returns the phones observed on air, most recent first.
+  rpc ListPhones(DirectoryQuery) returns (PhoneList);
+  // Returns one observed phone.
+  rpc GetPhone(RecordId) returns (Phone);
+  // Returns saved registration results.
+  rpc ListRegistrations(Empty) returns (RegistrationList);
+  // Associates an observed phone with a subscriber, or clears the association when subscriber_id is unset.
+  rpc LinkPhone(LinkPhoneRequest) returns (Phone);
+  // Returns a page of Layer 3 messages that match the query.
+  rpc ListMessages(MessageQuery) returns (MessagePage);
+  // Returns one Layer 3 message with its raw bytes and decoded fields.
+  rpc GetMessage(RecordId) returns (L3Message);
+  // Returns a page of operational events that match the query.
+  rpc ListEvents(EventQuery) returns (EventPage);
+  // Returns the saved IQ captures.
+  rpc ListCaptures(Empty) returns (CaptureList);
+  // Starts or stops the cell.
+  rpc Control(ControlRequest) returns (CommandResult);
+  // Queues a mobile-terminated SMS.
+  rpc SendSms(SendSmsRequest) returns (SmsMessage);
+  // Returns queued, delivered and failed SMS.
+  rpc ListSms(Empty) returns (SmsList);
+  // Queues a mobile-terminated call to a handset.
+  rpc StartCall(StartCallRequest) returns (CallRecord);
+  // Requests that a call be cleared.
+  rpc EndCall(RecordId) returns (CallRecord);
+  // Returns call records.
+  rpc ListCalls(Empty) returns (CallList);
+  // Queues a console group call that holds the floor for duration_ms without audio.
+  rpc StartDispatch(StartDispatchRequest) returns (DispatchCall);
+  // Queues a console group call. Its speech is sent with PushDispatchAudio.
+  rpc BeginDispatchSpeech(StartDispatchRequest) returns (DispatchCall);
+  // Adds one frame of speech to a call started with BeginDispatchSpeech.
+  rpc PushDispatchAudio(DispatchAudioRequest) returns (Empty);
+  // Streams the decoded speech of one talkgroup.
+  rpc ListenDispatch(ListenDispatchRequest) returns (stream DispatchAudioChunk);
+  // Requests that a dispatch call end and closes its console audio.
+  rpc EndDispatch(RecordId) returns (DispatchCall);
+  // Returns dispatch call records.
+  rpc ListDispatch(Empty) returns (DispatchCallList);
+  // Returns one dispatch call record.
+  rpc GetDispatch(RecordId) returns (DispatchCall);
+}
+
+message ListenDispatchRequest {
+  string network = 1;
+  uint32 group_id = 2;
+}
+
+message DispatchAudioChunk {
+  uint32 sample_rate_hz = 1;
+  // Mono signed 16-bit little-endian PCM. Empty on subscription acknowledgement.
+  bytes pcm_s16le = 2;
+  uint32 talker_id = 3;
+  int64 dispatch_id = 4;
+  uint64 dropped_chunks = 5;
+}
+
+message DispatchAudioRequest {
+  int64 dispatch_id = 1;
+  uint64 sequence = 2;
+  // Exactly 720 mono samples at 8000 Hz, signed 16-bit little-endian PCM.
+  bytes pcm_s16le = 3;
+}
+
+message StartDispatchRequest {
+  string network = 1;
+  uint32 group_id = 2;
+  uint32 talker_id = 3;
+  // Zero transmits until the talker ends it. Otherwise at least 1000.
+  uint32 duration_ms = 4;
+  string request_id = 5;
+}
+
+enum DispatchState {
+  DISPATCH_STATE_UNSPECIFIED = 0;
+  DISPATCH_STATE_QUEUED = 1;
+  DISPATCH_STATE_PAGING = 2;
+  DISPATCH_STATE_GRANTED = 3;
+  DISPATCH_STATE_ENDED = 4;
+  DISPATCH_STATE_FAILED = 5;
+}
+
+message DispatchCall {
+  int64 id = 1;
+  string network = 2;
+  uint32 group_id = 3;
+  // Initial talker ID, retained when the floor changes.
+  uint32 talker_id = 4;
+  uint32 duration_ms = 5;
+  DispatchState state = 6;
+  string detail = 7;
+  int64 created_unix_ms = 8;
+  int64 updated_unix_ms = 9;
+  bool cancellation_requested = 10;
+  optional uint32 channel_identifier = 11;
+  optional uint32 responding_individual_id = 12;
+  // Current or last granted talker, absent before a traffic grant.
+  optional uint32 current_talker_id = 13;
+}
+
+message DispatchCallList {
+  repeated DispatchCall calls = 1;
+}
+
+message Empty {
+}
+
+message RecordId {
+  int64 id = 1;
+}
+
+enum IdentityKind {
+  IDENTITY_KIND_UNSPECIFIED = 0;
+  IDENTITY_KIND_TMSI = 1;
+  IDENTITY_KIND_OPAQUE = 2;
+  IDENTITY_KIND_IMSI = 3;
+  IDENTITY_KIND_IMEI = 4;
+  IDENTITY_KIND_INDIVIDUAL = 5;
+}
+
+enum DecodeStatus {
+  DECODE_STATUS_UNSPECIFIED = 0;
+  DECODE_STATUS_DECODED = 1;
+  DECODE_STATUS_PARTIAL = 2;
+  DECODE_STATUS_UNKNOWN = 3;
+  DECODE_STATUS_MALFORMED = 4;
+}
+
+enum Direction {
+  DIRECTION_UNSPECIFIED = 0;
+  DIRECTION_UPLINK = 1;
+  DIRECTION_DOWNLINK = 2;
+}
+
+enum Integrity {
+  INTEGRITY_UNSPECIFIED = 0;
+  INTEGRITY_CRC_VALID = 1;
+  INTEGRITY_CRC_FAILED = 2;
+  INTEGRITY_TX_SUBMITTED = 3;
+  INTEGRITY_NOT_CHECKED = 4;
+}
+
+enum Lifecycle {
+  LIFECYCLE_UNSPECIFIED = 0;
+  LIFECYCLE_STOPPED = 1;
+  LIFECYCLE_STARTING = 2;
+  LIFECYCLE_RUNNING = 3;
+  LIFECYCLE_STOPPING = 4;
+  LIFECYCLE_FAULTED = 5;
+}
+
+enum EventLevel {
+  EVENT_LEVEL_UNSPECIFIED = 0;
+  EVENT_LEVEL_INFO = 1;
+  EVENT_LEVEL_WARNING = 2;
+  EVENT_LEVEL_ERROR = 3;
+}
+
+enum ControlAction {
+  CONTROL_ACTION_UNSPECIFIED = 0;
+  CONTROL_ACTION_STOP = 1;
+  CONTROL_ACTION_START = 2;
+}
+
+message Metric {
+  string name = 1;
+  optional double number = 2;
+  string text = 3;
+  string unit = 4;
+  string unavailable_reason = 5;
+  string provenance = 6;
+}
+
+message Subscriber {
+  int64 id = 1;
+  string name = 2;
+  IdentityKind identity_kind = 3;
+  string identity = 4;
+  bool enabled = 5;
+  string notes = 6;
+  uint64 revision = 7;
+  int64 created_unix_ms = 8;
+  int64 updated_unix_ms = 9;
+  bool deleted = 10;
+  string phone_number = 11;
+  // The IMSI for an IMSI subscriber, or the IMSI last reported with an IMEI subscriber's IMEI.
+  // Empty when none is known.
+  string imsi = 12;
+}
+
+message SubscriberWrite {
+  int64 id = 1;
+  string name = 2;
+  IdentityKind identity_kind = 3;
+  string identity = 4;
+  bool enabled = 5;
+  string notes = 6;
+  uint64 expected_revision = 7;
+  string phone_number = 8;
+}
+
+// A page of subscribers or phones. A limit of 0 returns every row and ignores offset.
+message DirectoryQuery {
+  uint32 limit = 1;
+  uint32 offset = 2;
+  // Matches names, phone numbers, IMSIs and IMEIs.
+  string text = 3;
+  // Filters ListPhones by uplink activity. Requires a positive page limit when set.
+  PhoneActivity phone_activity = 4;
+}
+
+enum PhoneActivity {
+  PHONE_ACTIVITY_UNSPECIFIED = 0;
+  PHONE_ACTIVITY_ACTIVE = 1;
+  PHONE_ACTIVITY_INACTIVE = 2;
+}
+
+message SubscriberList {
+  repeated Subscriber subscribers = 1;
+  // Offset of the next page. Unset on the last page.
+  optional uint32 next_offset = 2;
+  uint64 total_matches = 3;
+}
+
+message DeleteSubscriberRequest {
+  int64 id = 1;
+  uint64 expected_revision = 2;
+}
+
+message Phone {
+  int64 id = 1;
+  string run_id = 2;
+  string session_id = 3;
+  string identity = 4;
+  IdentityKind identity_kind = 5;
+  optional int64 subscriber_id = 6;
+  string association_evidence = 7;
+  int64 first_unix_ms = 8;
+  int64 last_unix_ms = 9;
+  uint64 messages = 10;
+  string channel = 11;
+  bool subscriber_deleted = 12;
+  string subscriber_name = 13;
+  repeated string imeis = 14;
+  // The IMSI for an IMSI phone, or the IMSI last reported with an IMEI phone's IMEI. Empty when
+  // none is known.
+  string imsi = 15;
+  string subscriber_phone_number = 16;
+}
+
+message PhoneList {
+  repeated Phone phones = 1;
+  // Offset of the next page. Unset on the last page.
+  optional uint32 next_offset = 2;
+  uint64 total_matches = 3;
+}
+
+message LinkPhoneRequest {
+  int64 phone_id = 1;
+  // Unset clears the phone's subscriber association.
+  optional int64 subscriber_id = 2;
+}
+
+message L3Message {
+  int64 id = 1;
+  string run_id = 2;
+  string session_id = 3;
+  int64 unix_ms = 4;
+  uint64 sequence = 5;
+  uint32 slot_number = 6;
+  optional uint64 sample_index = 7;
+  Direction direction = 8;
+  string channel = 9;
+  Integrity integrity = 10;
+  DecodeStatus decode_status = 11;
+  string name = 12;
+  optional uint32 protocol_discriminator = 13;
+  // Excludes N(S) and retains bit 8 for US extensions.
+  optional uint32 message_type = 14;
+  optional uint32 transaction_id = 15;
+  bytes raw_pdu = 16;
+  google.protobuf.Struct decoded = 17;
+  string parse_error = 18;
+  optional int64 phone_id = 19;
+  repeated string undecoded = 20;
+  string provenance = 21;
+  optional uint32 sapi = 22;
+  // The mobile identity in the message, as sent. Unspecified when it has none.
+  IdentityKind sent_identity_kind = 23;
+  string sent_identity = 24;
+}
+
+message MessageQuery {
+  optional int64 before_id = 1;
+  uint32 limit = 2;
+  optional int64 phone_id = 3;
+  optional Direction direction = 4;
+  optional DecodeStatus decode_status = 5;
+  string text = 6;
+  bool unassociated_only = 7;
+  string protocol = 8;
+  optional int64 since_unix_ms = 9;
+  optional int64 until_unix_ms = 10;
+  string run_id = 11;
+  string session_id = 12;
+  string channel = 13;
+  bool hide_broadcasts = 14;
+  optional int64 after_id = 15;
+  RecordKind record_kind = 16;
+  optional int64 record_id = 17;
+}
+
+message MessagePage {
+  repeated L3Message messages = 1;
+  optional int64 next_before_id = 2;
+  // Rows matching the query, counted up to 1000.
+  uint64 total_matches = 3;
+}
+
+message Event {
+  int64 id = 1;
+  string run_id = 2;
+  int64 unix_ms = 3;
+  EventLevel level = 4;
+  string component = 5;
+  string message = 6;
+  optional int64 phone_id = 7;
+  google.protobuf.Struct fields = 8;
+}
+
+message EventQuery {
+  optional int64 before_id = 1;
+  uint32 limit = 2;
+  string text = 3;
+  optional EventLevel level = 4;
+  string component = 5;
+  string run_id = 6;
+  optional int64 since_unix_ms = 7;
+  optional int64 until_unix_ms = 8;
+  bool minimum_level = 9;
+  optional int64 after_id = 10;
+  optional int64 phone_id = 11;
+}
+
+message EventPage {
+  repeated Event events = 1;
+  optional int64 next_before_id = 2;
+  // Rows matching the query, counted up to 1000.
+  uint64 total_matches = 3;
+}
+
+message Assignment {
+  string session_id = 1;
+  uint32 random_reference = 2;
+  uint32 channel_identifier = 3;
+  uint32 interleave = 4;
+  uint32 offset = 5;
+  uint64 assigned_at_slot = 6;
+  uint64 expires_at_slot = 7;
+  string setup_reason = 8;
+}
+
+message Capture {
+  int64 id = 1;
+  string path = 2;
+  string run_id = 3;
+  int64 unix_ms = 4;
+  uint64 samples = 5;
+  uint32 sample_rate_hz = 6;
+  uint64 center_frequency_hz = 7;
+  string trigger = 8;
+  string session_id = 9;
+  bytes metadata_json = 10;
+  optional uint64 file_size_bytes = 11;
+  bool file_available = 12;
+}
+
+message CaptureList {
+  repeated Capture captures = 1;
+}
+
+message Snapshot {
+  string run_id = 1;
+  uint64 revision = 2;
+  int64 unix_ms = 3;
+  Lifecycle lifecycle = 4;
+  repeated Metric cell = 5;
+  repeated Metric radio = 6;
+  repeated Metric counters = 7;
+  repeated Assignment assignments = 8;
+  uint64 dropped_events = 9;
+  uint32 slot_number = 10;
+  uint64 slots_elapsed = 11;
+  repeated Metric capabilities = 12;
+  string configuration_yaml = 13;
+  reserved 14;
+  reserved "configuration_revision";
+  Spectrum spectrum = 15;
+  int64 last_rx_unix_ms = 16;
+  int64 last_uplink_unix_ms = 17;
+  uint64 records_revision = 18;
+}
+
+message ControlRequest {
+  ControlAction action = 1;
+}
+
+message CommandResult {
+  string message = 1;
+}
+
+message Spectrum {
+  repeated float offset_hz = 1;
+  repeated float dbfs = 2;
+  uint32 sample_rate_hz = 3;
+  int64 unix_ms = 4;
+  string provenance = 5;
+}
+
+enum RegistrationService {
+  REGISTRATION_SERVICE_UNSPECIFIED = 0;
+  REGISTRATION_SERVICE_DISPATCH = 1;
+  REGISTRATION_SERVICE_INTERCONNECT = 2;
+}
+enum RegistrationState {
+  REGISTRATION_STATE_UNSPECIFIED = 0;
+  REGISTRATION_STATE_REQUESTED = 1;
+  REGISTRATION_STATE_ACCEPT_SENT = 2;
+  REGISTRATION_STATE_REGISTERED = 3;
+  REGISTRATION_STATE_REJECTED = 4;
+  REGISTRATION_STATE_FAILED = 5;
+  REGISTRATION_STATE_DETACHED = 6;
+}
+// Latest outcome per allocation and service. This does not establish handset reachability.
+message Registration {
+  // Stable identity allocation ID, shared across registration services.
+  int64 id = 1;
+  IdentityKind identity_kind = 2;
+  string identity = 3;
+  string network = 4;
+  string imsi = 5;
+  uint32 tmsi = 6;
+  uint32 individual_id = 7;
+  repeated uint32 group_ids = 8;
+  optional int64 subscriber_id = 9;
+  RegistrationService service = 10;
+  RegistrationState state = 11;
+  string run_id = 12;
+  string session_id = 13;
+  int64 unix_ms = 14;
+  string detail = 15;
+  bool authenticated = 16;
+}
+message RegistrationList { repeated Registration registrations = 1; }
+
+enum SmsState {
+  SMS_STATE_UNSPECIFIED = 0;
+  SMS_STATE_QUEUED = 1;
+  SMS_STATE_PAGING = 2;
+  SMS_STATE_SENDING = 3;
+  SMS_STATE_WAITING_REPORT = 4;
+  SMS_STATE_DELIVERED = 5;
+  SMS_STATE_FAILED = 6;
+}
+message SendSmsRequest {
+  string recipient_imsi = 1;
+  string sender = 2;
+  string text = 3;
+  string request_id = 4;
+}
+message SmsMessage {
+  int64 id = 1;
+  string recipient_imsi = 2;
+  string sender = 3;
+  string text = 4;
+  SmsState state = 5;
+  uint32 attempts = 6;
+  string detail = 7;
+  int64 created_unix_ms = 8;
+  int64 updated_unix_ms = 9;
+  string network = 10;
+}
+message IncomingSms {
+  int64 id = 1;
+  string sender_imsi = 2;
+  string destination = 3;
+  string text = 4;
+  string detail = 5;
+  int64 created_unix_ms = 6;
+  optional int64 forwarded_sms_id = 7;
+  optional uint32 rp_cause = 8;
+}
+message SmsList {
+  repeated SmsMessage messages = 1;
+  repeated IncomingSms incoming = 2;
+}
+
+enum CallState {
+  CALL_STATE_UNSPECIFIED = 0;
+  CALL_STATE_QUEUED = 1;
+  CALL_STATE_PAGING = 2;
+  CALL_STATE_SETUP = 3;
+  CALL_STATE_RINGING = 4;
+  CALL_STATE_CLEARING = 5;
+  CALL_STATE_ENDED = 6;
+  CALL_STATE_FAILED = 7;
+  CALL_STATE_CAPTURING = 8;
+  CALL_STATE_CONNECTED = 9;
+}
+message StartCallRequest {
+  string recipient_imsi = 1;
+  string caller_number = 2;
+  string request_id = 3;
+}
+message CallRecord {
+  int64 id = 1;
+  // For outgoing calls this identifies the originating handset.
+  string recipient_imsi = 2;
+  string caller_number = 3;
+  CallState state = 4;
+  string detail = 5;
+  int64 created_unix_ms = 6;
+  int64 updated_unix_ms = 7;
+  string network = 8;
+  bool cancellation_requested = 9;
+  bool mobile_originated = 10;
+  string called_number = 11;
+}
+message CallList { repeated CallRecord calls = 1; }
+
+
+enum RecordKind {
+  RECORD_KIND_UNSPECIFIED = 0;
+  RECORD_KIND_CALL = 1;
+  RECORD_KIND_SMS = 2;
+  RECORD_KIND_INCOMING_SMS = 3;
+  RECORD_KIND_DISPATCH = 4;
+  RECORD_KIND_CAPTURE = 5;
+}
+message RecordRequest {
+  RecordKind kind = 1;
+  int64 id = 2;
+  // Returns timeline entries older than this activity ID. Unset returns the latest entries.
+  optional int64 before_activity_id = 3;
+  uint32 limit = 4;
+}
+message RecordQuery {
+  RecordKind kind = 1;
+  optional int64 before_id = 2;
+  uint32 limit = 3;
+  string text = 4;
+  string imsi = 5;
+  string run_id = 6;
+  string session_id = 7;
+  optional int64 since_unix_ms = 8;
+  optional int64 until_unix_ms = 9;
+  optional int32 state = 10;
+  optional uint32 group_id = 11;
+  string network = 12;
+  optional int64 phone_id = 13;
+  optional int64 after_id = 14;
+  RecordKind related_kind = 15;
+  optional int64 related_id = 16;
+  optional bool mobile_originated = 17;
+  repeated int32 states = 18;
+}
+message RecordPage {
+  repeated CallRecord calls = 1;
+  repeated SmsMessage sms = 2;
+  repeated IncomingSms incoming_sms = 3;
+  repeated DispatchCall dispatch = 4;
+  repeated Capture captures = 5;
+  optional int64 next_before_id = 6;
+  uint64 total_matches = 7;
+}
+message RecordActivity {
+  int64 id = 1;
+  int64 unix_ms = 2;
+  int32 state = 3;
+  string detail = 4;
+  string run_id = 5;
+  bool historical = 6;
+}
+message RecordSession {
+  string run_id = 1;
+  string session_id = 2;
+  string role = 3;
+  int64 first_unix_ms = 4;
+}
+message RecordDetail {
+  RecordKind kind = 1;
+  int64 id = 2;
+  CallRecord call = 3;
+  SmsMessage sms = 4;
+  IncomingSms incoming_sms = 5;
+  DispatchCall dispatch = 6;
+  Capture capture = 7;
+  repeated RecordActivity activity = 8;
+  repeated RecordSession sessions = 9;
+  repeated Phone phones = 10;
+  repeated Capture related_captures = 11;
+  optional int64 next_before_activity_id = 12;
+  bool history_complete = 13;
+  repeated RecordLink links = 14;
+  repeated MediaDiagnostics media = 15;
+}
+
+message RecordLink {
+  RecordKind kind = 1;
+  int64 id = 2;
+  string label = 3;
+}
+
+message CaptureUsage {
+  uint64 used_bytes = 1;
+  uint64 used_files = 2;
+  uint64 max_bytes = 3;
+  uint64 max_files = 4;
+  string directory = 5;
+  int64 unix_ms = 6;
+}
+
+message MediaDiagnostics {
+  string session_id = 1;
+  int64 sampled_unix_ms = 2;
+  string local_address = 3;
+  string remote_address = 4;
+  string codec = 5;
+  uint64 duration_ms = 6;
+  uint64 idle_ms = 7;
+  uint64 rtp_tx_packets = 8;
+  uint64 rtp_rx_packets = 9;
+  uint64 rtp_rx_dropped_packets = 10;
+  uint64 rtp_late_or_duplicate_packets = 11;
+  uint64 rtp_missing_packets = 12;
+  uint64 gateway_voice_frames = 13;
+  uint64 gateway_silence_frames = 14;
+  uint64 decode_failures = 15;
+  uint64 erasure_frames = 16;
+  uint64 rtp_tx_silence_packets = 17;
+  string run_id = 18;
+}
+
+
+enum HubConnectionState {
+  HUB_CONNECTION_STATE_DISABLED = 0;
+  HUB_CONNECTION_STATE_CONNECTING = 1;
+  HUB_CONNECTION_STATE_CONNECTED = 2;
+  HUB_CONNECTION_STATE_DISCONNECTED = 3;
+}
+message HubConnectionRequest {
+  bool enabled = 1;
+  string endpoint = 2;
+  string credential = 3;
+}
+message HubMapping {
+  uint32 local_group_id = 1;
+  string hub_group_id = 2;
+  bool enabled = 3;
+}
+message HubTalkgroup {
+  string id = 1;
+  string name = 2;
+  string description = 3;
+  bool is_public = 4;
+  bool can_listen = 5;
+  bool can_transmit = 6;
+  bool joined = 7;
+  string speaker = 8;
+  uint32 talker_id = 9;
+}
+message HubTalkgroups {
+  HubConnectionState state = 1;
+  string endpoint = 2;
+  bool credential_set = 3;
+  string detail = 4;
+  repeated HubTalkgroup groups = 5;
+  repeated HubMapping mappings = 6;
+  bool media_ready = 7;
+}
+
+message ConsoleInput {
+  oneof request {
+    ListenDispatchRequest listen = 1;
+    Empty stop_listening = 2;
+    DispatchAudioRequest audio = 3;
+  }
+}
+
+message ConsoleUpdate {
+  oneof update {
+    Snapshot snapshot = 1;
+    DispatchAudioChunk audio = 2;
+    ConsoleAudioResult upload = 3;
+    string listen_error = 4;
+  }
+}
+
+message ConsoleAudioResult {
+  int64 dispatch_id = 1;
+  uint64 sequence = 2;
+  optional string error = 3;
+}
