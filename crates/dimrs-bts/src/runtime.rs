@@ -147,9 +147,18 @@ fn open_radio(config: &BtsConfig) -> Result<RadioHalves, BtsError> {
     crate::radio::open(config)
 }
 
+fn start_sip(config: &BtsConfig) -> Result<Option<crate::sip::Gateway>, BtsError> {
+    Ok(config
+        .sip
+        .enabled
+        .then(|| crate::sip::Gateway::start(config.sip.clone(), config.voice_codec))
+        .transpose()?)
+}
+
 pub fn run(config: &BtsConfig, options: RunOptions) -> Result<RunSummary, BtsError> {
+    let sip = start_sip(config)?;
     let radio = open_radio(config)?;
-    run_with_radio(config, options, radio)
+    run_with_radio_inner(config, options, radio, sip, None)
 }
 
 /// Runs the cell on an open radio: starts the receive thread if the radio can receive, then runs
@@ -159,7 +168,8 @@ pub fn run_with_radio(
     options: RunOptions,
     radio: RadioHalves,
 ) -> Result<RunSummary, BtsError> {
-    run_with_radio_inner(config, options, radio, None)
+    let sip = start_sip(config)?;
+    run_with_radio_inner(config, options, radio, sip, None)
 }
 
 pub fn run_managed(
@@ -167,14 +177,16 @@ pub fn run_managed(
     options: RunOptions,
     hub: Hub,
 ) -> Result<RunSummary, BtsError> {
+    let sip = start_sip(config)?;
     let radio = open_radio(config)?;
-    run_with_radio_inner(config, options, radio, Some(hub))
+    run_with_radio_inner(config, options, radio, sip, Some(hub))
 }
 
 fn run_with_radio_inner(
     config: &BtsConfig,
     options: RunOptions,
     mut radio: RadioHalves,
+    sip: Option<crate::sip::Gateway>,
     operations: Option<Hub>,
 ) -> Result<RunSummary, BtsError> {
     let mut scheduler = DownlinkScheduler::new(config)?;
@@ -255,15 +267,24 @@ fn run_with_radio_inner(
                 thread::Builder::new()
                     .name("dimrs-bts-rx".to_string())
                     .spawn(move || {
-                        receive_loop(
-                            &config,
-                            rx,
-                            clock,
-                            timing_offset_samples,
-                            queues,
-                            &shutdown,
-                            operations,
-                        )
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            receive_loop(
+                                &config,
+                                rx,
+                                clock,
+                                timing_offset_samples,
+                                queues,
+                                &shutdown,
+                                Services { sip, operations },
+                            )
+                        }))
+                        .unwrap_or_else(|_| {
+                            Err(BtsError::radio("the receive thread panicked".into()))
+                        });
+                        if result.is_err() {
+                            shutdown.store(true, Ordering::Relaxed);
+                        }
+                        result
                     })
                     .map_err(|source| BtsError::ThreadSpawn {
                         name: "dimrs-bts-rx",
@@ -310,9 +331,7 @@ fn run_with_radio_inner(
             summary.capture = receive.capture;
         }
         Some(Ok(Err(error))) => return Err(error),
-        Some(Err(_)) => {
-            warn!("the receive thread panicked, so its counts are missing from the summary");
-        }
+        Some(Err(_)) => return Err(BtsError::radio("the receive thread panicked".into())),
     }
     info!("cell down: {summary}");
     Ok(summary)
@@ -703,6 +722,11 @@ struct TransmitQueues {
     dispatch: crate::dispatch::DispatchQueue,
 }
 
+struct Services {
+    sip: Option<crate::sip::Gateway>,
+    operations: Option<Hub>,
+}
+
 fn receive_loop(
     config: &BtsConfig,
     rx: Box<dyn RadioRx>,
@@ -710,7 +734,7 @@ fn receive_loop(
     timing_offset_samples: i64,
     queues: TransmitQueues,
     shutdown: &AtomicBool,
-    operations: Option<Hub>,
+    Services { sip, operations }: Services,
 ) -> Result<ReceiveSummary, BtsError> {
     let TransmitQueues {
         speech,
@@ -718,11 +742,6 @@ fn receive_loop(
         dedicated,
         dispatch,
     } = queues;
-    let sip = config
-        .sip
-        .enabled
-        .then(|| crate::sip::Gateway::start(config.sip.clone(), config.voice_codec))
-        .transpose()?;
     let mut worker = UplinkWorker::new(config, Arc::clone(&clock), timing_offset_samples)?;
     let mut receiver = Receiver {
         speech,
@@ -2045,6 +2064,52 @@ mod hardware_timing_tests {
         );
         assert_eq!(owners.len(), 1);
         assert_eq!(owners[0].reservation, next);
+    }
+
+    fn run_with_failing_section(section: &str) -> (BtsError, usize) {
+        const SLOT_LIMIT: u64 = 400;
+        let text = format!(
+            "{}\n{section}",
+            include_str!("../tests/data/bts.example.yaml")
+        );
+        let config = BtsConfig::parse(&text, std::path::Path::new("bts.example.yaml")).unwrap();
+        let (radio, handle) = crate::radio::loopback(&config, 1).unwrap();
+        let driver = thread::spawn(move || {
+            let mut blocks = 0;
+            while handle.output.recv().is_ok() {
+                thread::sleep(Duration::from_millis(1));
+                blocks += 1;
+            }
+            blocks
+        });
+        let options = RunOptions {
+            slots: Some(SLOT_LIMIT),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            sn0: SlotNumber::new(0).unwrap(),
+            frame0: 0,
+        };
+        let error = run_with_radio(&config, options, radio).unwrap_err();
+        let blocks = driver.join().unwrap();
+        assert!(blocks < SLOT_LIMIT as usize, "transmitted {blocks} blocks");
+        (error, blocks)
+    }
+
+    #[test]
+    fn a_sip_failure_is_returned_before_transmit_starts() {
+        let (error, blocks) = run_with_failing_section(
+            "sip:\n  enabled: true\n  listen_addr: \"192.0.2.10:5060\"\n  \
+             request_uri_template: \"sip:{called}@sip.example.com:5060\"\n  \
+             from_domain: sip.example.com\n  rtp_listen_addr: \"192.0.2.10\"\n",
+        );
+        assert!(matches!(error, BtsError::Sip(_)), "{error}");
+        assert_eq!(blocks, 0);
+    }
+
+    #[test]
+    fn a_receive_setup_failure_stops_transmit() {
+        let (error, _) =
+            run_with_failing_section("calls:\n  unmatched_number_audio: /missing/audio.wav\n");
+        assert!(matches!(error, BtsError::AudioWav { .. }), "{error}");
     }
 
     #[test]
