@@ -16,9 +16,6 @@ cell:
   cell_id: 48
   operator_codes: [5]
 
-uplink:
-  window_ms: 15
-
 registration:
   allow_unknown: true
   request_imei: false

@@ -60,6 +60,13 @@ svelterust = { git = "https://github.com/chrismoos/svelterust.git", rev = "ac3f6
 tower.workspace = true
 tokio-util.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+audio_thread_priority.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+thread-priority.workspace = true
+rustix.workspace = true
+
 [build-dependencies]
 tonic-prost-build.workspace = true
 svelterust-build = { git = "https://github.com/chrismoos/svelterust.git", rev = "ac3f6ca7a0e020069dd73df93076f2a0732c51f7" }

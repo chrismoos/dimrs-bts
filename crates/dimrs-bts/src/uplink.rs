@@ -42,6 +42,9 @@ const READ_TIMEOUT: ReadTimeout = ReadTimeout::For(Duration::from_millis(100));
 /// Median codeword error above which an assigned channel's payload is not a rate-1/2 codeword.
 /// Uncoded data and a mis-ordered symbol map both sit near 0.33.
 const CODEWORD_ERROR_WARN: f32 = 0.25;
+/// The burst detector takes its noise floor from the median block power, so most of a window must
+/// be received samples.
+const MAX_FILL_DIVISOR: usize = 3;
 const CODEWORD_WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -142,6 +145,7 @@ pub(crate) struct ControlWindow {
     history_start_slot: i64,
     totals: UplinkTotals,
     discontinuity: Option<u64>,
+    end_sample: u64,
     channels: Vec<(Channel, Vec<BasicSlotBurst>)>,
 }
 
@@ -154,6 +158,9 @@ impl ControlWindow {
     }
     pub(crate) fn window_start_sample(&self) -> u64 {
         self.start_sample
+    }
+    pub(crate) fn end_sample(&self) -> u64 {
+        self.end_sample
     }
     pub(crate) fn mark_discontinuity(&mut self) {
         self.discontinuity.get_or_insert(self.start_sample);
@@ -191,6 +198,13 @@ impl ControlWindow {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Received {
+    start_sample: u64,
+    from: usize,
+    to: usize,
+}
+
 pub struct UplinkWorker {
     receiver: UplinkReceiver,
     /// Reads the 53-symbol basic slots of an assigned channel, where the random-access receiver
@@ -212,6 +226,8 @@ pub struct UplinkWorker {
     stream_origin_ticks: Option<u64>,
     discontinuity: bool,
     timestamp_gap_pending: bool,
+    carried: Option<Received>,
+    filled_samples: usize,
     print_decoded: bool,
     color_code: ColorCode,
     traffic_channels: Vec<Channel>,
@@ -255,6 +271,8 @@ impl UplinkWorker {
             stream_origin_ticks: None,
             discontinuity: false,
             timestamp_gap_pending: false,
+            carried: None,
+            filled_samples: 0,
             print_decoded: config.log.decoded_slots,
             color_code: config.color_code()?,
             traffic_channels: Vec::new(),
@@ -285,6 +303,7 @@ impl UplinkWorker {
             history_start_slot: self.traffic_history_start_slot(),
             totals: self.totals,
             discontinuity: self.take_discontinuity(),
+            end_sample: self.window_start_sample + self.window.len() as u64,
             channels,
         }
     }
@@ -317,94 +336,143 @@ impl UplinkWorker {
     ) -> Result<bool, BtsError> {
         while self.window.len() < self.window_samples {
             poll()?;
-            let want = (self.window_samples - self.window.len()).min(self.block.len());
-            let read = match rx.read(&mut self.block[..want], READ_TIMEOUT) {
-                Ok(read) => read,
-                Err(error) if error.kind() == sdr_hal::error::ErrorKind::Timeout => {
-                    return Ok(false);
+            let received = match self.carried.take() {
+                Some(received) => received,
+                None => {
+                    let want = (self.window_samples - self.window.len()).min(self.block.len());
+                    let read = match rx.read(&mut self.block[..want], READ_TIMEOUT) {
+                        Ok(read) => read,
+                        Err(error) if error.kind() == sdr_hal::error::ErrorKind::Timeout => {
+                            return Ok(false);
+                        }
+                        Err(error) => return Err(BtsError::radio(error)),
+                    };
+                    if read.overflow {
+                        self.timestamp_gap_pending = true;
+                    }
+                    if read.samples_read == 0 {
+                        return Ok(false);
+                    }
+                    let Some(received) = self.locate(&read, rx.tick_rate())? else {
+                        continue;
+                    };
+                    received
                 }
-                Err(error) => return Err(BtsError::radio(error)),
             };
-            if read.overflow {
-                warn!("uplink receive overflow, discarding the partial window");
-                self.window.clear();
-                self.basic_tail.clear();
-                self.discontinuity = true;
-                self.timestamp_gap_pending = true;
+            self.align(received.start_sample);
+            let count = (received.to - received.from).min(self.window_samples - self.window.len());
+            let end = received.from + count;
+            self.window
+                .extend_from_slice(&self.block[received.from..end]);
+            if end < received.to {
+                self.carried = Some(Received {
+                    start_sample: received.start_sample + count as u64,
+                    from: end,
+                    to: received.to,
+                });
             }
-            if read.samples_read == 0 {
-                return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn locate(
+        &mut self,
+        read: &sdr_hal::RxReadResult,
+        tick_rate: u64,
+    ) -> Result<Option<Received>, BtsError> {
+        let expected = self.window_start_sample + self.window.len() as u64;
+        let gap_pending = std::mem::take(&mut self.timestamp_gap_pending);
+        if let Some(epoch) = self.clock.hardware_epoch() {
+            if tick_rate != epoch.tick_rate {
+                return Err(BtsError::radio(
+                    "RX and TX timestamp clock rates differ".into(),
+                ));
             }
-            let expected = self.window_start_sample + self.window.len() as u64;
-            let (start_sample, skip) = if let Some(epoch) = self.clock.hardware_epoch() {
-                if rx.tick_rate() != epoch.tick_rate {
-                    return Err(BtsError::radio(
-                        "RX and TX timestamp clock rates differ".into(),
-                    ));
-                }
-                let index = epoch
-                    .sample_index(read.time_ticks, self.clock.sample_rate_hz())
-                    .ok_or_else(|| {
-                        BtsError::radio("RX timestamp exceeds sample-index range".into())
-                    })?;
-                if self.stream_origin_ticks.is_none() {
-                    self.stream_origin_ticks = Some(read.time_ticks);
-                    info!(
-                        "RX timing anchor: first_rx_ticks={} tx_epoch_ticks={} sample_index={index}",
-                        read.time_ticks, epoch.tx_ticks
-                    );
-                }
-                self.timestamp_gap_pending = false;
-                if index < 0 && index.unsigned_abs() >= read.samples_read as u64 {
-                    continue;
-                }
-                let skip = if index < 0 {
+            let index = epoch
+                .sample_index(read.time_ticks, self.clock.sample_rate_hz())
+                .ok_or_else(|| BtsError::radio("RX timestamp exceeds sample-index range".into()))?;
+            if self.stream_origin_ticks.is_none() {
+                self.stream_origin_ticks = Some(read.time_ticks);
+                info!(
+                    "RX timing anchor: first_rx_ticks={} tx_epoch_ticks={} sample_index={index}",
+                    read.time_ticks, epoch.tx_ticks
+                );
+            }
+            if index < 0 && index.unsigned_abs() >= read.samples_read as u64 {
+                return Ok(None);
+            }
+            return Ok(Some(Received {
+                start_sample: index.max(0) as u64,
+                from: if index < 0 {
                     index.unsigned_abs() as usize
                 } else {
                     0
-                };
-                let start = index.max(0) as u64;
-                const TIMESTAMP_ROUNDING_SAMPLES: u64 = 1;
-                if (self.window_start_sample != 0 || !self.window.is_empty())
-                    && start.abs_diff(expected) > TIMESTAMP_ROUNDING_SAMPLES
-                {
-                    warn!(
-                        "RX timestamp discontinuity: expected_sample={expected} actual_sample={start}"
-                    );
-                    self.window.clear();
-                    self.basic_tail.clear();
-                    self.discontinuity = true;
-                }
-                (start, skip)
-            } else {
-                let origin = *self.stream_origin_ticks.get_or_insert(read.time_ticks);
-                let start = if std::mem::take(&mut self.timestamp_gap_pending) {
-                    self.discontinuity = true;
-                    let tick_rate = rx.tick_rate();
-                    if tick_rate == 0 || read.time_ticks < origin {
-                        return Err(BtsError::radio(sdr_hal::error::Error::invalid_setting(
-                            "RX timestamp clock is zero or moved backwards",
-                        )));
-                    }
-                    let elapsed_ticks = u128::from(read.time_ticks - origin);
-                    u64::try_from(
-                        (elapsed_ticks * u128::from(self.clock.sample_rate_hz())
-                            + u128::from(tick_rate / 2))
-                            / u128::from(tick_rate),
-                    )
-                    .map_err(|error| BtsError::radio(error.to_string().into()))?
-                } else {
-                    expected
-                };
-                (start, 0)
-            };
+                },
+                to: read.samples_read,
+            }));
+        }
+        let origin = *self.stream_origin_ticks.get_or_insert(read.time_ticks);
+        let start_sample = if gap_pending {
+            if tick_rate == 0 || read.time_ticks < origin {
+                return Err(BtsError::radio(sdr_hal::error::Error::invalid_setting(
+                    "RX timestamp clock is zero or moved backwards",
+                )));
+            }
+            let elapsed_ticks = u128::from(read.time_ticks - origin);
+            u64::try_from(
+                (elapsed_ticks * u128::from(self.clock.sample_rate_hz())
+                    + u128::from(tick_rate / 2))
+                    / u128::from(tick_rate),
+            )
+            .map_err(|error| BtsError::radio(error.to_string().into()))?
+        } else {
+            expected
+        };
+        Ok(Some(Received {
+            start_sample,
+            from: 0,
+            to: read.samples_read,
+        }))
+    }
+
+    fn align(&mut self, start_sample: u64) {
+        const TIMESTAMP_ROUNDING_SAMPLES: u64 = 1;
+        let expected = self.window_start_sample + self.window.len() as u64;
+        if expected == 0 {
+            self.window_start_sample = start_sample;
+            return;
+        }
+        if start_sample.abs_diff(expected) <= TIMESTAMP_ROUNDING_SAMPLES {
             if self.window.is_empty() {
                 self.window_start_sample = start_sample;
             }
-            self.window
-                .extend_from_slice(&self.block[skip..read.samples_read]);
+            return;
         }
-        Ok(true)
+        let room = self.window_samples - self.window.len();
+        let missing = start_sample
+            .checked_sub(expected)
+            .map(|missing| usize::try_from(missing).unwrap_or(usize::MAX));
+        if let Some(missing) = missing
+            && self.filled_samples + missing.min(room) <= self.window_samples / MAX_FILL_DIVISOR
+        {
+            let fill = missing.min(room);
+            warn!(
+                "RX gap: expected_sample={expected} actual_sample={start_sample} filled_samples={fill}"
+            );
+            self.window
+                .resize(self.window.len() + fill, Complex32::default());
+            self.filled_samples += fill;
+            return;
+        }
+        warn!(
+            "RX timestamp discontinuity: expected_sample={expected} actual_sample={start_sample} discarded_samples={}",
+            self.window.len()
+        );
+        self.window.clear();
+        self.basic_tail.clear();
+        self.filled_samples = 0;
+        self.window_start_sample = start_sample;
+        self.discontinuity = true;
     }
 
     pub(crate) fn take_discontinuity(&mut self) -> Option<u64> {
@@ -721,6 +789,7 @@ impl UplinkWorker {
             .extend_from_slice(&self.window[self.window.len().saturating_sub(keep)..]);
         self.window_start_sample += self.window.len() as u64;
         self.window.clear();
+        self.filled_samples = 0;
     }
 
     fn print(&self, burst: &UplinkBurst) {
@@ -899,7 +968,7 @@ mod tests {
         assert!(!worker.fill_window(&mut rx).unwrap());
         rx.overflow = true;
         assert!(!worker.fill_window(&mut rx).unwrap());
-        assert!(worker.window().is_empty());
+        assert_eq!(worker.window().len(), 30_000);
         rx.ticks = 450_000;
         rx.remaining = 90_000;
         assert!(worker.fill_window(&mut rx).unwrap());
@@ -1348,5 +1417,121 @@ mod tests {
             worker.slot_source().grid.sn0,
             SlotNumber::new(1006).unwrap()
         );
+    }
+
+    struct GappedRx(std::collections::VecDeque<(u64, usize)>);
+
+    impl RadioRx for GappedRx {
+        fn rx_sample_rate_hz(&self) -> f64 {
+            1_000_000.0
+        }
+        fn tick_rate(&self) -> u64 {
+            1_000_000
+        }
+        fn get_hardware_time(&self) -> Result<u64, sdr_hal::error::Error> {
+            Ok(0)
+        }
+        fn rx_read(
+            &mut self,
+            buf: &mut [Complex32],
+            _timeout_us: i64,
+        ) -> Result<sdr_hal::RxReadResult, sdr_hal::error::Error> {
+            let Some((start, left)) = self.0.front_mut() else {
+                return Ok(sdr_hal::RxReadResult {
+                    samples_read: 0,
+                    time_ticks: 0,
+                    overflow: false,
+                });
+            };
+            let samples_read = buf.len().min(*left);
+            buf[..samples_read].fill(Complex32::new(1.0, 0.0));
+            let time_ticks = *start;
+            *start += samples_read as u64;
+            *left -= samples_read;
+            if *left == 0 {
+                self.0.pop_front();
+            }
+            Ok(sdr_hal::RxReadResult {
+                samples_read,
+                time_ticks,
+                overflow: false,
+            })
+        }
+        fn rx_activate(&mut self, _: Option<u64>) -> Result<(), sdr_hal::error::Error> {
+            Ok(())
+        }
+        fn stop(&mut self) -> Result<(), sdr_hal::error::Error> {
+            Ok(())
+        }
+    }
+
+    fn windows_across(first_run: usize, gap: u64) -> Vec<(u64, usize, bool)> {
+        let config = config();
+        let clock = SlotClock::new(
+            config.radio.sample_rate_hz,
+            config.samples_per_slot().unwrap(),
+            SlotNumber::new(1000).unwrap(),
+            0,
+        );
+        let epoch = crate::clock::HardwareEpoch {
+            tx_ticks: 0,
+            tick_rate: 1_000_000,
+        };
+        let mut worker =
+            UplinkWorker::new(&config, SharedSlotClock::with_epoch(&clock, Some(epoch)), 0)
+                .unwrap();
+        let resume = first_run as u64 + gap;
+        let mut rx = GappedRx([(0, first_run), (resume, 400_000)].into());
+        let mut windows = Vec::new();
+        while worker.fill_window(&mut rx).unwrap() {
+            assert_eq!(worker.window().len(), worker.window_samples());
+            for (offset, sample) in worker.window().iter().enumerate() {
+                let at = worker.window_start_sample + offset as u64;
+                let received = at < first_run as u64 || at >= resume;
+                assert_eq!(sample.re == 1.0, received, "sample {at}");
+            }
+            let zeros = worker.window().iter().filter(|s| s.re == 0.0).count();
+            windows.push((
+                worker.window_start_sample,
+                zeros,
+                worker.take_discontinuity().is_some(),
+            ));
+            worker.advance();
+        }
+        windows
+    }
+
+    #[test]
+    fn a_short_gap_is_filled_and_loses_no_received_samples() {
+        let windows = windows_across(40_000, 20_000);
+        assert_eq!(windows[0], (0, 20_000, false));
+        assert_eq!(windows[1], (90_000, 0, false));
+    }
+
+    #[test]
+    fn a_short_gap_across_a_window_boundary_is_filled_in_both_windows() {
+        let windows = windows_across(80_000, 20_000);
+        assert_eq!(windows[0], (0, 10_000, false));
+        assert_eq!(windows[1], (90_000, 10_000, false));
+    }
+
+    #[test]
+    fn a_long_gap_keeps_a_mostly_received_window_and_resumes_at_the_next_sample() {
+        for gap in [84_000, 122_000, 2_000_000, 15_000_000] {
+            let windows = windows_across(70_000, gap);
+            assert_eq!(windows[0], (0, 20_000, false), "gap {gap}");
+            assert_eq!(windows[1], (70_000 + gap, 0, true), "gap {gap}");
+            assert!(
+                windows[2..]
+                    .iter()
+                    .all(|&(_, zeros, gap)| zeros == 0 && !gap)
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_gap_early_in_a_window_restarts_it() {
+        let windows = windows_across(10_000, 84_000);
+        assert_eq!(windows[0], (94_000, 0, true));
     }
 }

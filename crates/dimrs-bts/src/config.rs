@@ -94,6 +94,8 @@ pub struct BtsConfig {
     pub capture: CaptureConfig,
     #[serde(default)]
     pub log: LogConfig,
+    #[serde(default)]
+    pub realtime: crate::realtime::Config,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -739,6 +741,9 @@ impl BtsConfig {
                 "must be between 0 (disabled) and 10 seconds",
             ));
         }
+        self.realtime
+            .validate()
+            .map_err(|field| invalid(field, "must be between 1 and 99"))?;
         self.validate_uplink()?;
         self.validate_capture()?;
         self.validate_system_information()?;

@@ -125,6 +125,25 @@ These settings enable features that have their own page:
 | `sip` | Connects calls to a SIP phone system. | [SIP calling](sip.md) |
 | `sms_hub` | Exchanges texts with other sites. | [SMS hub](sms.md) |
 
+## Real-time scheduling
+
+These settings are under `realtime`:
+
+| Setting | Default | Description |
+|---|---|---|
+| `enabled` | `true` | Requests real-time scheduling for the threads that send and receive radio samples. |
+| `tx_priority` | `80` | Sets the priority of the transmit thread on Linux, from 1 to 99. |
+| `rx_priority` | `75` | Sets the priority of the receive thread on Linux, from 1 to 99. |
+| `driver_priority` | `70` | Sets the priority of the radio driver on Linux, from 1 to 99. |
+
+Linux allows this only with permission. Run the cell with `sudo`, or grant the permission to the binary after each build:
+
+```sh
+sudo setcap cap_sys_nice+ep target/release/dimrs-bts
+```
+
+Without permission, the log contains `real-time scheduling is not available` and the cell runs with normal scheduling.
+
 ## Logging
 
 `log.level` sets the log level. The default is `info`, and `debug` gives more detail. `--log-level` replaces the value in the file. When the `RUST_LOG` environment variable is set, it takes precedence over both.

@@ -12,12 +12,18 @@ fn frame(control: u8, more: bool, bytes: &[u8]) -> DcchFrame {
     DcchFrame::from_octets(SAPI_SIGNALLING, raw)
 }
 fn setup() -> (RegistrationController, DedicatedTx, Assignment) {
+    setup_with(|_| {})
+}
+fn setup_with(
+    adjust: impl FnOnce(&mut BtsConfig),
+) -> (RegistrationController, DedicatedTx, Assignment) {
     let mut config = BtsConfig::parse(
         include_str!("../../tests/data/bts.example.yaml"),
         Path::new("bts.example.yaml"),
     )
     .unwrap();
     config.registration.request_imei = false;
+    adjust(&mut config);
     let assignment = ControlPlane::new(&config)
         .unwrap()
         .on_channel_request(
@@ -158,11 +164,7 @@ fn unknown_tmsi_requests_identity_and_malformed_response_does_not_stop_cell() {
     c.receive(a, frame(0x11, false, &response), 2).unwrap();
     assert_eq!(state(&c), proto::RegistrationState::Requested);
     assert!(c.sessions[&a.channel.channel_identifier].pending.is_some());
-    assert_eq!(
-        c.discontinue("RX discontinuity interrupted registration")
-            .unwrap(),
-        [a]
-    );
+    assert_eq!(c.discontinue("Cell stopped").unwrap(), [a]);
     assert_eq!(state(&c), proto::RegistrationState::Failed);
 }
 #[test]
@@ -1193,4 +1195,141 @@ fn only_a_dcch_still_in_request_counts_as_waiting_for_its_assignment() {
         .unwrap()
         .link_confirmed = true;
     assert!(!controller.in_request(assignment));
+}
+
+fn connected_call(now: u64) -> (RegistrationController, DedicatedTx, Assignment, i64) {
+    const CAPTURE_SECONDS: u16 = 10;
+    let (mut controller, mut tx, source) =
+        setup_with(|config| config.calls.speech_capture_seconds = CAPTURE_SECONDS);
+    let imsi = "316010123450001";
+    let Admission::Allowed(record) = controller
+        .admit(&MobileIdentity::Imsi(imsi.into()))
+        .unwrap()
+    else {
+        panic!("admission expected")
+    };
+    let call = controller
+        .ledger
+        .queue_call(proto::StartCallRequest {
+            recipient_imsi: imsi.into(),
+            caller_number: "1000".into(),
+            request_id: "connected-call".into(),
+        })
+        .unwrap();
+    let scheduler = crate::downlink::DownlinkScheduler::new(&controller.config).unwrap();
+    controller
+        .poll_sms(&scheduler.ccch_queue(), &[source], 0)
+        .unwrap();
+    let mut response = vec![RR_PD, 0x27, 0, 1, 5];
+    let identity = MobileIdentity::Tmsi(record.tmsi).encode().unwrap();
+    response.push(identity.len() as u8);
+    response.extend(identity);
+    controller
+        .receive(source, frame(0xC2, false, &response), 1)
+        .unwrap();
+    next(&mut tx, source);
+    next(&mut tx, source);
+    controller
+        .receive(source, frame(0x81, false, &[]), 2)
+        .unwrap();
+    controller
+        .receive(source, frame(0x01, false, &[0x83, 8]), 3)
+        .unwrap();
+    let mut control = ControlPlane::new(&controller.config).unwrap();
+    control
+        .on_channel_request(
+            dimrs_l3::ChannelRequest {
+                setup_reason: source.setup_reason,
+                random_reference: source.random_reference,
+            },
+            SlotNumber::new(0).unwrap(),
+            0,
+            0,
+        )
+        .unwrap();
+    let transfer = control
+        .reserve_transfer(source, 0x19, dimrs_l3::ie::ChannelType::TchSingleUser, 4)
+        .unwrap();
+    controller.prepare_transfer(transfer, 4).unwrap();
+    assert!(controller.activate_transfer(transfer, 5).unwrap());
+    let target = control.activate_transfer(transfer, 5).unwrap();
+    controller
+        .receive(target, frame(0x00, false, &[0x83, 7]), now)
+        .unwrap();
+    assert!(controller.calls.connected(target));
+    let session = &controller.sessions[&target.channel.channel_identifier];
+    assert!(session.pending.is_some());
+    (controller, tx, target, call.id)
+}
+
+#[test]
+fn an_unacknowledged_message_does_not_end_a_connected_call() {
+    let (mut c, _tx, a, call) = connected_call(6);
+    let mut now = 6;
+    for _ in 0..2 * crate::protocol::REGISTRATION_MAX_RETRIES {
+        now += c.acknowledgement_slots();
+        assert!(c.poll(now, &[a]).unwrap().is_empty());
+    }
+    assert!(c.calls.connected(a));
+    assert_eq!(
+        c.ledger.call(call).unwrap().state,
+        proto::CallState::Capturing as i32
+    );
+}
+
+#[test]
+fn a_lost_radio_link_fails_the_call_and_sends_channel_release_before_freeing_the_channel() {
+    let (mut c, mut tx, a, call) = connected_call(6);
+    tx.next(SlotNumber::new(7).unwrap(), 7).unwrap();
+    assert!(c.radio_link_lost(a, 8).unwrap());
+    assert!(c.releasing(a));
+    assert_eq!(
+        c.ledger.call(call).unwrap().state,
+        proto::CallState::Failed as i32
+    );
+    assert_eq!(c.ledger.call(call).unwrap().detail, "Radio link lost");
+    let pending = c.sessions[&a.channel.channel_identifier]
+        .pending
+        .as_ref()
+        .unwrap();
+    assert!(pending.purpose == Purpose::Release);
+    let mut now = 8;
+    let mut released = Vec::new();
+    for _ in 0..crate::protocol::REGISTRATION_MAX_RETRIES {
+        assert!(released.is_empty());
+        now += c.acknowledgement_slots();
+        released = c.poll(now, &[a]).unwrap();
+    }
+    assert_eq!(released, [a]);
+}
+
+#[test]
+fn a_channel_without_a_call_is_not_held_for_release() {
+    let (mut c, _tx, a) = setup();
+    assert!(!c.radio_link_lost(a, 1).unwrap());
+    assert!(!c.releasing(a));
+    assert_eq!(c.sessions.len(), 1);
+}
+
+#[test]
+fn slots_without_samples_do_not_use_up_retries_or_registration_time() {
+    let (mut c, _tx, a) = setup();
+    let request = request(MobileIdentity::Imsi("316010123456789".into()));
+    c.receive(a, frame(ECHO_CONTROL, false, &request), 0)
+        .unwrap();
+    const BLIND_SLOTS: u64 = 134;
+    let timeout = c.acknowledgement_slots();
+    c.extend_deadlines(BLIND_SLOTS);
+    assert!(c.poll(timeout + BLIND_SLOTS - 1, &[a]).unwrap().is_empty());
+    let id = a.channel.channel_identifier;
+    assert_eq!(c.sessions[&id].pending.as_ref().unwrap().retries, 0);
+    c.receive(a, frame(RECEIVE_READY | 1, false, &[]), BLIND_SLOTS + 1)
+        .unwrap();
+    c.receive(
+        a,
+        frame(1, false, &[wire::MM_PD, wire::US_REGISTRATION_COMPLETE]),
+        BLIND_SLOTS + 2,
+    )
+    .unwrap();
+    assert_eq!(state(&c), proto::RegistrationState::Registered);
 }

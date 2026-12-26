@@ -119,10 +119,12 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut radio = None;
     let mut start_requested = !args.serve_only;
+    let mut stop_requested = false;
     let mut failed = false;
     while !shutdown.load(Ordering::Relaxed) {
         if start_requested && radio.is_none() {
             failed = false;
+            stop_requested = false;
             let radio_stop = Arc::new(AtomicBool::new(false));
             let options = RunOptions {
                 slots: args.slots,
@@ -154,7 +156,7 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             .as_ref()
             .is_some_and(|(thread, _)| thread.is_finished())
         {
-            let (handle, stop) = radio.take().expect("finished radio exists");
+            let (handle, _) = radio.take().expect("finished radio exists");
             let result = handle.join();
             hub.cell_stopped();
             match result {
@@ -164,7 +166,7 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 // The radio daemon may close its socket before the cell sees the stop request.
                 Ok(Err(BtsError::Radio { detail }))
-                    if stop.load(Ordering::Relaxed) || shutdown.load(Ordering::Relaxed) =>
+                    if stop_requested || shutdown.load(Ordering::Relaxed) =>
                 {
                     info!("cell stopped: radio closed during shutdown ({detail})");
                     hub.set_lifecycle(Lifecycle::Stopped);
@@ -188,6 +190,7 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             Some(ControlAction::Start) => start_requested = true,
             Some(ControlAction::Stop) => {
                 if let Some((_, stop)) = &radio {
+                    stop_requested = true;
                     hub.set_lifecycle(Lifecycle::Stopping);
                     stop.store(true, Ordering::Relaxed);
                 }

@@ -3,7 +3,7 @@
 use crate::operations::Counters;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded};
 use log::{info, warn};
@@ -14,8 +14,12 @@ use sdr_hal::{RadioRx, ReadTimeout, RxReadResult};
 use crate::BtsError;
 
 pub(crate) const READ_BLOCK_SAMPLES: usize = 15_000;
-const BUFFERED_WINDOWS: usize = 16;
+const BUFFERED_MS: usize = 1500;
+const MIN_BUFFERED_WINDOWS: usize = 2;
+const MAX_TIMESTAMP_ERROR_SAMPLES: f64 = 1.5;
 const READ_TIMEOUT: ReadTimeout = ReadTimeout::For(Duration::from_millis(100));
+const RESTART_LIMIT: Duration = Duration::from_secs(5);
+const RESTART_INTERVAL: Duration = Duration::from_millis(20);
 
 struct Block {
     samples: Vec<Complex32>,
@@ -39,13 +43,17 @@ pub(crate) struct RxWriter {
     blocks: Sender<Block>,
     recycled: Receiver<Vec<Complex32>>,
     recycle: Sender<Vec<Complex32>>,
+    hardware_timestamps: bool,
     metrics: Option<Arc<Counters>>,
 }
 
 impl RxQueue {
     pub(crate) fn new(rx: &dyn RadioRx, window_samples: usize) -> (Self, RxWriter) {
         let batch_samples = window_samples.clamp(1, READ_BLOCK_SAMPLES);
-        let capacity = window_samples.div_ceil(batch_samples) * BUFFERED_WINDOWS;
+        let buffered_samples = (rx.rx_sample_rate_hz() * BUFFERED_MS as f64 / 1000.0) as usize;
+        let capacity = buffered_samples
+            .max(window_samples * MIN_BUFFERED_WINDOWS)
+            .div_ceil(batch_samples);
         let (send, blocks) = bounded(capacity);
         let (recycled, buffers) = bounded(capacity + 1);
         for _ in 0..=capacity {
@@ -68,6 +76,7 @@ impl RxQueue {
                 blocks: send,
                 recycled: buffers,
                 recycle: recycled,
+                hardware_timestamps: false,
                 metrics: None,
             },
         )
@@ -176,6 +185,10 @@ impl RxWriter {
     pub(crate) fn observe(&mut self, metrics: Arc<Counters>) {
         self.metrics = Some(metrics);
     }
+    /// Without a hardware clock, timestamps follow host time and jump between contiguous reads.
+    pub(crate) fn use_hardware_timestamps(&mut self) {
+        self.hardware_timestamps = true;
+    }
     fn dropped(&self, count: usize) {
         if let Some(metrics) = &self.metrics {
             metrics.rx_drops.fetch_add(count as u64, Ordering::Relaxed);
@@ -262,6 +275,7 @@ pub(crate) fn drain(
     shutdown: &AtomicBool,
 ) -> Result<(), BtsError> {
     let batch_samples = writer.batch_samples;
+    let ticks_per_sample = rx.tick_rate() as f64 / rx.rx_sample_rate_hz();
     let mut scratch = vec![Complex32::default(); batch_samples];
     let activated = rx.rx_activate(None).map_err(BtsError::radio);
     let result = activated.and_then(|()| {
@@ -273,6 +287,8 @@ pub(crate) fn drain(
         let mut gap = false;
         let mut filled = 0;
         let mut first_tick = 0;
+        let mut end_tick = 0;
+        let mut failing_since: Option<Instant> = None;
         while !shutdown.load(Ordering::Relaxed) {
             let read = match rx.read(&mut scratch[filled..], READ_TIMEOUT) {
                 Ok(read) => read,
@@ -282,8 +298,41 @@ pub(crate) fn drain(
                     overflow: false,
                 },
                 Err(_) if shutdown.load(Ordering::Relaxed) => break,
-                Err(error) => return Err(BtsError::radio(error)),
+                Err(error) => {
+                    let since = *failing_since.get_or_insert_with(Instant::now);
+                    if !writer.hardware_timestamps
+                        || error.kind() != ErrorKind::Backend
+                        || since.elapsed() >= RESTART_LIMIT
+                    {
+                        return Err(BtsError::radio(error));
+                    }
+                    warn!("radio read failed, restarting the receive stream: {error}");
+                    if let Err(error) = rx.stop().and_then(|()| rx.rx_activate(None)) {
+                        warn!("the receive stream did not restart: {error}");
+                    }
+                    std::thread::sleep(RESTART_INTERVAL);
+                    RxReadResult {
+                        samples_read: 0,
+                        time_ticks: 0,
+                        overflow: true,
+                    }
+                }
             };
+            if read.samples_read > 0 {
+                if let Some(since) = failing_since.take() {
+                    if read.time_ticks < end_tick {
+                        return Err(BtsError::radio(Error::new(
+                            ErrorKind::Backend,
+                            "radio timestamps moved backwards after the receive stream restarted",
+                        )));
+                    }
+                    info!(
+                        "receive stream restarted after {} ms",
+                        since.elapsed().as_millis()
+                    );
+                }
+                end_tick = read.time_ticks + (read.samples_read as f64 * ticks_per_sample) as u64;
+            }
             if read.samples_read > 0
                 && let Some(metrics) = &writer.metrics
             {
@@ -292,15 +341,25 @@ pub(crate) fn drain(
                     Ordering::Relaxed,
                 );
             }
-            if read.overflow {
-                if let Some(metrics) = &writer.metrics {
-                    metrics.rx_overflows.fetch_add(1, Ordering::Relaxed);
+            if read.overflow
+                && let Some(metrics) = &writer.metrics
+            {
+                metrics.rx_overflows.fetch_add(1, Ordering::Relaxed);
+            }
+            // Only the first timestamp of a batch is kept, so a batch must be contiguous.
+            let resumed = writer.hardware_timestamps && read.samples_read > 0 && filled > 0 && {
+                let expected = first_tick as f64 + filled as f64 * ticks_per_sample;
+                read.time_ticks as f64 - expected > MAX_TIMESTAMP_ERROR_SAMPLES * ticks_per_sample
+            };
+            if (read.overflow || resumed) && filled > 0 {
+                if !writer.submit(&scratch, filled, first_tick, &mut gap, &mut dropped_samples)? {
+                    filled = 0;
+                    break;
                 }
-                writer.dropped(filled);
-                gap = true;
                 scratch.copy_within(filled..filled + read.samples_read, 0);
                 filled = 0;
             }
+            gap |= read.overflow || resumed;
             if filled == 0 && read.samples_read > 0 {
                 first_tick = read.time_ticks;
             }
@@ -340,7 +399,7 @@ mod tests {
 
     const RATE_HZ: f64 = 1_000_000.0;
     const TICK_RATE: u64 = 1_000_000;
-    const INITIAL_BLOCKS: usize = 32;
+    const INITIAL_BLOCKS: usize = 128;
 
     struct TestRadio {
         reads: Arc<AtomicUsize>,
@@ -463,14 +522,22 @@ mod tests {
         reader.join().unwrap().unwrap();
         let mut out = vec![Complex32::default(); READ_BLOCK_SAMPLES];
         let mut total = 0;
-        for expected_count in [READ_BLOCK_SAMPLES, READ_BLOCK_SAMPLES, 3000] {
+        let sent = (INITIAL_BLOCKS + 1) * SHORT_READ_SAMPLES;
+        assert_ne!(sent % READ_BLOCK_SAMPLES, 0);
+        while total < sent {
             let read = queue.read(&mut out, ReadTimeout::NonBlocking).unwrap();
-            assert_eq!(read.samples_read, expected_count);
+            assert_eq!(read.samples_read, READ_BLOCK_SAMPLES.min(sent - total));
             assert_eq!(read.time_ticks, total as u64);
             assert!(!read.overflow);
             total += read.samples_read;
         }
-        assert_eq!(total, (INITIAL_BLOCKS + 1) * SHORT_READ_SAMPLES);
+        assert_eq!(
+            queue
+                .read(&mut out, ReadTimeout::NonBlocking)
+                .unwrap()
+                .samples_read,
+            0
+        );
     }
 
     #[test]
@@ -497,7 +564,7 @@ mod tests {
         assert_eq!(second.samples_read, 1);
         assert_eq!(second.time_ticks, 44);
         assert!(!second.overflow);
-        assert_eq!(writer.recycled.len(), BUFFERED_WINDOWS + 1);
+        assert_eq!(writer.recycled.len(), writer.blocks.capacity().unwrap() + 1);
         assert_eq!(
             queue
                 .read(&mut out, ReadTimeout::NonBlocking)
@@ -506,5 +573,175 @@ mod tests {
             0
         );
         assert!(!queue.ended());
+    }
+
+    #[test]
+    fn buffered_time_does_not_depend_on_the_window() {
+        for window_ms in [15, 45, 90] {
+            let radio = ScriptedRadio {
+                reads: Default::default(),
+                shutdown: Default::default(),
+            };
+            let window_samples = RATE_HZ as usize * window_ms / 1000;
+            let (_queue, writer) = RxQueue::new(&radio, window_samples);
+            let buffered = writer.blocks.capacity().unwrap() * writer.batch_samples;
+            assert!(buffered >= radio.rx_sample_rate_hz() as usize * BUFFERED_MS / 1000);
+            assert!(buffered >= window_samples * MIN_BUFFERED_WINDOWS);
+        }
+    }
+
+    struct ScriptedRadio {
+        reads: std::collections::VecDeque<(u64, usize, bool)>,
+        shutdown: Arc<AtomicBool>,
+    }
+
+    struct FailingRadio {
+        failures: usize,
+        resume_tick: u64,
+        reads: usize,
+        active: bool,
+        shutdown: Arc<AtomicBool>,
+    }
+
+    impl RadioRx for FailingRadio {
+        fn rx_sample_rate_hz(&self) -> f64 {
+            RATE_HZ
+        }
+        fn tick_rate(&self) -> u64 {
+            TICK_RATE
+        }
+        fn get_hardware_time(&self) -> Result<u64, Error> {
+            Ok(0)
+        }
+        fn rx_activate(&mut self, _: Option<u64>) -> Result<(), Error> {
+            self.active = true;
+            Ok(())
+        }
+        fn stop(&mut self) -> Result<(), Error> {
+            self.active = false;
+            Ok(())
+        }
+        fn rx_read(&mut self, _: &mut [Complex32], _: i64) -> Result<RxReadResult, Error> {
+            assert!(self.active);
+            self.reads += 1;
+            let time_ticks = if self.reads == 1 {
+                1000
+            } else if self.reads <= 1 + self.failures {
+                return Err(Error::new(ErrorKind::Backend, "stream failed"));
+            } else {
+                self.shutdown.store(true, Ordering::Relaxed);
+                self.resume_tick
+            };
+            Ok(RxReadResult {
+                samples_read: 500,
+                time_ticks,
+                overflow: false,
+            })
+        }
+    }
+
+    fn drain_failing_radio(
+        resume_tick: u64,
+        hardware_timestamps: bool,
+    ) -> (RxQueue, Result<(), BtsError>) {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let radio = FailingRadio {
+            failures: 3,
+            resume_tick,
+            reads: 0,
+            active: false,
+            shutdown: Arc::clone(&shutdown),
+        };
+        let (queue, mut writer) = RxQueue::new(&radio, READ_BLOCK_SAMPLES);
+        if hardware_timestamps {
+            writer.use_hardware_timestamps();
+        }
+        let result = drain(Box::new(radio), writer, &shutdown);
+        (queue, result)
+    }
+
+    #[test]
+    fn a_failed_read_restarts_the_stream_and_marks_the_gap() {
+        let (mut queue, result) = drain_failing_radio(90_000, true);
+        result.unwrap();
+        let mut out = vec![Complex32::default(); READ_BLOCK_SAMPLES];
+        let before = queue.read(&mut out, ReadTimeout::NonBlocking).unwrap();
+        assert_eq!((before.time_ticks, before.samples_read), (1000, 500));
+        assert!(!before.overflow);
+        let after = queue.read(&mut out, ReadTimeout::NonBlocking).unwrap();
+        assert_eq!((after.time_ticks, after.samples_read), (90_000, 500));
+        assert!(after.overflow);
+    }
+
+    #[test]
+    fn a_failed_read_ends_reception_when_the_radio_clock_cannot_place_the_gap() {
+        assert!(drain_failing_radio(0, true).1.is_err());
+        assert!(drain_failing_radio(90_000, false).1.is_err());
+    }
+
+    impl RadioRx for ScriptedRadio {
+        fn rx_sample_rate_hz(&self) -> f64 {
+            RATE_HZ
+        }
+        fn tick_rate(&self) -> u64 {
+            TICK_RATE
+        }
+        fn get_hardware_time(&self) -> Result<u64, Error> {
+            Ok(0)
+        }
+        fn rx_activate(&mut self, _: Option<u64>) -> Result<(), Error> {
+            Ok(())
+        }
+        fn stop(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+        fn rx_read(&mut self, out: &mut [Complex32], _: i64) -> Result<RxReadResult, Error> {
+            let (time_ticks, samples_read, overflow) =
+                self.reads.pop_front().unwrap_or_else(|| {
+                    self.shutdown.store(true, Ordering::Relaxed);
+                    (0, 0, false)
+                });
+            for (offset, sample) in out[..samples_read].iter_mut().enumerate() {
+                *sample = Complex32::new((time_ticks + offset as u64) as f32, 0.0);
+            }
+            Ok(RxReadResult {
+                samples_read,
+                time_ticks,
+                overflow,
+            })
+        }
+    }
+
+    #[test]
+    fn a_gap_inside_a_batch_keeps_the_samples_on_both_sides_at_their_own_times() {
+        for reads in [
+            vec![(0, 1000, false), (0, 0, true), (5000, 1000, false)],
+            vec![(0, 400, false), (400, 600, true), (5000, 1000, false)],
+            vec![(0, 1000, false), (5000, 1000, false)],
+        ] {
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let radio = ScriptedRadio {
+                reads: reads.into(),
+                shutdown: Arc::clone(&shutdown),
+            };
+            let (mut queue, mut writer) = RxQueue::new(&radio, READ_BLOCK_SAMPLES);
+            writer.use_hardware_timestamps();
+            drain(Box::new(radio), writer, &shutdown).unwrap();
+            let mut out = vec![Complex32::default(); READ_BLOCK_SAMPLES];
+            let mut received = Vec::new();
+            loop {
+                let read = queue.read(&mut out, ReadTimeout::NonBlocking).unwrap();
+                if read.samples_read == 0 {
+                    break;
+                }
+                for (offset, sample) in out[..read.samples_read].iter().enumerate() {
+                    assert_eq!(sample.re, (read.time_ticks + offset as u64) as f32);
+                }
+                received.push((read.time_ticks, read.samples_read));
+            }
+            let total: usize = received.iter().map(|(_, count)| count).sum();
+            assert_eq!(total, 2000);
+            assert_eq!(received.last(), Some(&(5000, 1000)));
+        }
     }
 }

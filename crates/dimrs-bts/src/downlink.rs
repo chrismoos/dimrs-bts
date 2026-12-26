@@ -7,7 +7,7 @@
 //! 2. BCCH slots. System Information 0 and 1 are encoded at startup, cut into
 //!    9-octet segments by `dimrs_l2::MessageSegments`, and placed as US iDEN sites place
 //!    them: PTU 0 contains the SI0 segments in turn, PTUs 1 and 2 the SI1 segments in order. SI1
-//!    therefore repeats every `ceil(segments / 2)` BCCH slots. Local Time and its version update
+//!    therefore repeats every `ceil(segments / 2)` BCCH slots. Local Time updates
 //!    between complete SI1 messages from an atomic value published outside the TX thread.
 //! 3. CCCH slots. Up to three queued units per slot, null fill in the rest, and the $2 slot
 //!    descriptor announces each unit's partial ID.
@@ -51,8 +51,6 @@ const BCCH_SI0_VERSION: u8 = 0x0;
 const BCCH_SI1_VERSION: u8 = 0xA;
 const SEGMENT_HEADER_OCTETS: usize = PDU_OCTETS - SEGMENT_PAYLOAD_OCTETS;
 const LOCAL_TIME_OCTETS: usize = 4;
-const TAG_NIBBLE_MASK: u8 = 0x0F;
-const TAG_VERSION_SHIFT: u32 = 4;
 
 /// Bit 21 of a BCCH slot descriptor, "%1" in STD-32 and 1 on air.
 const BCCH_DESCRIPTOR_BIT21: bool = true;
@@ -166,7 +164,6 @@ struct BroadcastCycle {
     local_time: Arc<AtomicU32>,
     time_offset: usize,
     current_time: u32,
-    si1_version: u8,
 }
 
 impl BroadcastCycle {
@@ -186,7 +183,6 @@ impl BroadcastCycle {
             local_time: Arc::new(AtomicU32::new(value)),
             time_offset,
             current_time: value,
-            si1_version: BCCH_SI1_VERSION,
         })
     }
 
@@ -194,9 +190,10 @@ impl BroadcastCycle {
         if self.next_si1 == 0 {
             // One scalar holds the complete wire value. No other memory is published.
             let value = self.local_time.load(Ordering::Relaxed);
+            // STD-32 §4.3.6: a new version makes handsets read the BCCH again. After a signal loss,
+            // handsets do not return to a cell with a new version.
             if value != self.current_time {
                 self.current_time = value;
-                self.si1_version = (self.si1_version + 1) & TAG_NIBBLE_MASK;
                 for (i, byte) in value
                     .to_be_bytes()
                     .into_iter()
@@ -206,10 +203,6 @@ impl BroadcastCycle {
                     let offset = self.time_offset + i;
                     self.si1[offset / SEGMENT_PAYLOAD_OCTETS]
                         [SEGMENT_HEADER_OCTETS + offset % SEGMENT_PAYLOAD_OCTETS] = byte;
-                }
-                for segment in &mut self.si1 {
-                    segment[1] =
-                        (self.si1_version << TAG_VERSION_SHIFT) | (segment[1] & TAG_NIBBLE_MASK);
                 }
             }
         }
@@ -1325,7 +1318,7 @@ mod tests {
     }
 
     #[test]
-    fn local_time_changes_only_between_complete_si1_messages_and_changes_the_version() {
+    fn local_time_changes_only_between_complete_si1_messages_and_keeps_the_version() {
         use dimrs_l2::{SegmentAssembler, segment_assembler::Segment};
         use dimrs_l3::{
             BroadcastMessage,
@@ -1344,7 +1337,6 @@ mod tests {
         );
         let mut assembler = SegmentAssembler::new();
         let mut times = Vec::new();
-        let mut versions = Vec::new();
         for i in 0..2 * count {
             if i == 1 {
                 cycle
@@ -1352,9 +1344,7 @@ mod tests {
                     .store(u32::from_be_bytes([0xA5, 15, 0, 0]), Ordering::Relaxed);
             }
             let unit = cycle.next_si1_unit();
-            if i % count == 0 {
-                versions.push(unit[1] >> TAG_VERSION_SHIFT);
-            }
+            assert_eq!(unit[1] >> 4, BCCH_SI1_VERSION);
             if let Some(message) = assembler.push(&Segment::parse(&unit).unwrap()) {
                 let BroadcastMessage::SystemInformation1(si) =
                     BroadcastMessage::parse(message.octets()).unwrap()
@@ -1389,6 +1379,5 @@ mod tests {
                 }
             ]
         );
-        assert_ne!(versions[0], versions[1]);
     }
 }

@@ -1095,13 +1095,57 @@ impl CallController {
         }
         Ok(updates)
     }
+    pub fn connected(&self, assignment: Assignment) -> bool {
+        self.jobs.values().any(|job| {
+            job.assignment == Some(assignment)
+                && matches!(
+                    CallState::try_from(job.record.state),
+                    Ok(CallState::Connected | CallState::Capturing)
+                )
+        })
+    }
+
+    pub fn extend_deadlines(&mut self, slots: u64) {
+        for job in self.jobs.values_mut() {
+            if job.speech_capture != SpeechCapture::Active
+                || job.record.state == CallState::Clearing as i32
+            {
+                job.deadline = job.deadline.saturating_add(slots);
+            }
+            if job.assignment.is_none() {
+                job.next_page = job.next_page.saturating_add(slots);
+            }
+        }
+    }
+
+    pub fn radio_link_lost(
+        &mut self,
+        ledger: &mut Ledger,
+        assignment: Assignment,
+    ) -> Result<bool, BtsError> {
+        let ids = self
+            .jobs
+            .iter()
+            .filter(|(_, job)| job.assignment == Some(assignment))
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>();
+        for id in &ids {
+            match ledger.call_status(*id, &self.run, CallState::Failed, "Radio link lost") {
+                Ok(()) | Err(crate::operations::StoreError::Conflict) => {}
+                Err(error) => return Err(error.into()),
+            }
+            self.jobs.remove(id);
+        }
+        Ok(!ids.is_empty())
+    }
+
     pub fn discontinue(&mut self, ledger: &mut Ledger) -> Result<(), BtsError> {
         for id in self.jobs.keys() {
             ledger.call_status(
                 *id,
                 &self.run,
                 CallState::Failed,
-                "Call interrupted by cell stop or receive discontinuity",
+                "Call interrupted by cell stop",
             )?;
         }
         if let Some(gateway) = &self.sip {

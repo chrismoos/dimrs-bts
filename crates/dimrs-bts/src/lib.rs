@@ -54,6 +54,7 @@ pub(crate) mod hub_ptt;
 pub mod operations;
 pub mod protocol;
 pub mod radio;
+pub mod realtime;
 mod registration;
 mod runtime;
 mod rx_queue;

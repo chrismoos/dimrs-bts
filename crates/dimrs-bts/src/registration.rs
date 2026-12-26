@@ -1177,6 +1177,57 @@ impl RegistrationController {
         };
         Ok(())
     }
+    pub fn extend_deadlines(&mut self, slots: u64) {
+        for session in self.sessions.values_mut() {
+            if let Some(pending) = &mut session.pending {
+                pending.deadline = pending.deadline.saturating_add(slots);
+            }
+            match &mut session.phase {
+                Phase::EquipmentIdentity { deadline }
+                | Phase::Complete { deadline }
+                | Phase::Release { deadline }
+                | Phase::Service { deadline }
+                | Phase::Transfer { deadline, .. } => *deadline = deadline.saturating_add(slots),
+                Phase::Request | Phase::Identity | Phase::Accept => {}
+            }
+        }
+        self.sms.extend_deadlines(slots);
+        self.calls.extend_deadlines(slots);
+    }
+
+    pub fn releasing(&self, assignment: Assignment) -> bool {
+        self.sessions
+            .get(&assignment.channel.channel_identifier)
+            .is_some_and(|session| {
+                session.assignment == assignment && matches!(session.phase, Phase::Release { .. })
+            })
+    }
+
+    pub fn radio_link_lost(&mut self, assignment: Assignment, now: u64) -> Result<bool, BtsError> {
+        let id = assignment.channel.channel_identifier;
+        let Some(mut session) = self.sessions.remove(&id) else {
+            return Ok(false);
+        };
+        let result = (|| {
+            if session.assignment != assignment {
+                return Ok(false);
+            }
+            if !self.calls.radio_link_lost(&mut self.ledger, assignment)? {
+                return Ok(false);
+            }
+            let update = crate::calls::CallUpdate {
+                assignment,
+                messages: Vec::new(),
+                finished: true,
+                request_transfer: false,
+            };
+            self.apply_call_update(&mut session, update, now)?;
+            Ok(true)
+        })();
+        self.sessions.insert(id, session);
+        result
+    }
+
     pub fn discontinue(&mut self, detail: &str) -> Result<Vec<Assignment>, BtsError> {
         self.sms.discontinue(&mut self.ledger)?;
         self.calls.discontinue(&mut self.ledger)?;
@@ -1230,6 +1281,16 @@ impl RegistrationController {
             {
                 pending.retries += 1;
                 pending.deadline = now + self.acknowledgement_slots();
+                if pending.retries >= crate::protocol::REGISTRATION_MAX_RETRIES
+                    && pending.purpose == Purpose::Call
+                    && session.assignment.channel_type == dimrs_l3::ie::ChannelType::TchSingleUser
+                    && self.calls.connected(session.assignment)
+                {
+                    log::warn!(
+                        "Handset has not acknowledged a message during a connected call, still sending: channel={id}"
+                    );
+                    pending.retries = 0;
+                }
                 if pending.retries >= crate::protocol::REGISTRATION_MAX_RETRIES {
                     expired = true;
                 } else {

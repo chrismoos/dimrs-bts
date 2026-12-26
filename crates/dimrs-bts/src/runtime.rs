@@ -24,6 +24,7 @@ use crate::downlink::{CcchQueue, DownlinkScheduler, DownlinkSummary};
 use crate::operations::telemetry::{self, Telemetry, TxSlot};
 use crate::operations::{Hub, proto};
 use crate::radio::RadioHalves;
+use crate::realtime;
 use crate::uplink::{ControlWindow, TrafficLease, UplinkTotals, UplinkWorker};
 
 const STATE_INTERVAL: Duration = Duration::from_secs(5);
@@ -141,8 +142,13 @@ fn transmit_epoch(radio: &RadioHalves) -> Result<Option<HardwareEpoch>, BtsError
     }
 }
 
+fn open_radio(config: &BtsConfig) -> Result<RadioHalves, BtsError> {
+    let _scheduling = realtime::apply(config.realtime, realtime::Role::Driver);
+    crate::radio::open(config)
+}
+
 pub fn run(config: &BtsConfig, options: RunOptions) -> Result<RunSummary, BtsError> {
-    let radio = crate::radio::open(config)?;
+    let radio = open_radio(config)?;
     run_with_radio(config, options, radio)
 }
 
@@ -161,7 +167,7 @@ pub fn run_managed(
     options: RunOptions,
     hub: Hub,
 ) -> Result<RunSummary, BtsError> {
-    let radio = crate::radio::open(config)?;
+    let radio = open_radio(config)?;
     run_with_radio_inner(config, options, radio, Some(hub))
 }
 
@@ -274,6 +280,8 @@ fn run_with_radio_inner(
         }
     };
 
+    // Linux threads inherit priority, so start the receive thread before raising this one.
+    let scheduling = realtime::apply(config.realtime, realtime::Role::Tx);
     let transmit = transmit_loop(
         &mut scheduler,
         radio.tx.as_mut(),
@@ -282,6 +290,7 @@ fn run_with_radio_inner(
         &options,
         operations.as_ref(),
     );
+    drop(scheduling);
     // Stop the receive thread whatever the transmit loop did, so a transmit error does not leave
     // it streaming.
     options.shutdown.store(true, Ordering::Relaxed);
@@ -451,6 +460,9 @@ fn transmit_slots(
                 diagnostics.write.as_micros(),
                 diagnostics.sleep_overshoot.as_micros()
             );
+            if let Some(lead_ms) = diagnostics.minimum_lead_ms.filter(|lead_ms| *lead_ms < 0.0) {
+                warn!("transmit fell {:.1} ms behind the radio", -lead_ms);
+            }
             report_health(tx, clock.slots_elapsed(), operations, &mut diagnostics);
             diagnostics.reset_timings();
         }
@@ -756,6 +768,9 @@ fn receive_loop(
     });
     let (mut queued, mut writer) =
         crate::rx_queue::RxQueue::new(rx.as_ref(), config.uplink_window_samples());
+    if clock.hardware_epoch().is_some() {
+        writer.use_hardware_timestamps();
+    }
     if let Some(hub) = &operations {
         writer.observe(hub.counters.clone());
         queued.observe(hub.counters.clone());
@@ -766,13 +781,20 @@ fn receive_loop(
         receiver.recorder.is_armed()
     );
     let capture_samples = receiver.recorder.is_armed();
-    const CONTROL_QUEUE_WINDOWS: usize = 8;
+    const CONTROL_QUEUE_MS: usize = 720;
+    const MIN_CONTROL_QUEUE_WINDOWS: usize = 2;
+    let control_queue_windows = CONTROL_QUEUE_MS
+        .div_ceil(config.uplink.window_ms as usize)
+        .max(MIN_CONTROL_QUEUE_WINDOWS);
     let assignments = Arc::new(crossbeam_queue::ArrayQueue::new(1));
-    let (windows_tx, windows_rx) = crossbeam_channel::bounded(CONTROL_QUEUE_WINDOWS);
+    let (windows_tx, windows_rx) = crossbeam_channel::bounded(control_queue_windows);
     let (mut receiver, result) = thread::scope(|scope| -> Result<_, BtsError> {
         let reader = thread::Builder::new()
             .name("iden-radio-rx".to_string())
-            .spawn_scoped(scope, move || crate::rx_queue::drain(rx, writer, shutdown))
+            .spawn_scoped(scope, move || {
+                let _scheduling = realtime::apply(config.realtime, realtime::Role::Rx);
+                crate::rx_queue::drain(rx, writer, shutdown)
+            })
             .map_err(|source| BtsError::ThreadSpawn {
                 name: "iden-radio-rx",
                 source,
@@ -927,6 +949,42 @@ struct DecoderAssignments {
     leases: Vec<TrafficLease>,
 }
 
+#[derive(Default)]
+struct ReceiveLevel {
+    peak: f32,
+    clipped_samples: usize,
+}
+
+impl ReceiveLevel {
+    const CLIP_LEVEL: f32 = 0.98;
+    const MIN_CLIPPED_SAMPLES: usize = 16;
+
+    fn observe(&mut self, samples: &[num_complex::Complex32]) {
+        for sample in samples {
+            let level = sample.re.abs().max(sample.im.abs());
+            self.peak = self.peak.max(level);
+            self.clipped_samples += usize::from(level >= Self::CLIP_LEVEL);
+        }
+    }
+
+    fn overloaded(&self) -> bool {
+        self.clipped_samples >= Self::MIN_CLIPPED_SAMPLES
+    }
+
+    fn report(self) {
+        let peak_dbfs = 20.0 * self.peak.log10();
+        if self.overloaded() {
+            warn!(
+                "the receiver is overloaded, so calls can fade or drop: peak_dbfs={peak_dbfs:.1} \
+                 clipped_samples={}. Decrease radio.rx_gain_db or move the phone away",
+                self.clipped_samples
+            );
+        } else {
+            info!("RX level: peak_dbfs={peak_dbfs:.1}");
+        }
+    }
+}
+
 struct DecodedWindow {
     window: ControlWindow,
     output: Option<dimrs_rx::UplinkOutput>,
@@ -943,10 +1001,17 @@ fn decode_windows(
 ) -> Result<(), BtsError> {
     let mut assignments = DecoderAssignments::default();
     let mut dropped_windows = 0u64;
+    let mut level = ReceiveLevel::default();
+    let mut last_level = Instant::now();
     while !rx.ended() && !shutdown.load(Ordering::Relaxed) {
         let full = worker.fill_window_with_poll(rx, || Ok(()))?;
         if !full && (!rx.ended() || worker.window().is_empty()) {
             continue;
+        }
+        level.observe(worker.window());
+        if last_level.elapsed() >= STATE_INTERVAL {
+            std::mem::take(&mut level).report();
+            last_level = Instant::now();
         }
         while let Some(update) = updates.pop() {
             assignments = update;
@@ -965,9 +1030,6 @@ fn decode_windows(
             output,
             decode_us: started.elapsed().as_micros(),
         };
-        // A window the control worker cannot take is dropped so decoding keeps real time.
-        // The next delivered window is marked discontinuous, which resets link state as a
-        // sample gap does.
         if dropped_windows != 0 {
             batch.window.mark_discontinuity();
         }
@@ -1053,6 +1115,7 @@ fn receive_windows(
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
         };
+        let previous_end = receiver.window.end_sample();
         receiver.window = batch.window;
         let full = batch.output.is_some();
         if last_state.elapsed() >= STATE_INTERVAL {
@@ -1106,15 +1169,18 @@ fn receive_windows(
         }
         if let Some(first_sample) = receiver.window.take_discontinuity() {
             receiver.recorder.discontinuity(first_sample)?;
-            receiver.traffic.clear();
+            let blind_slots = blind_slots(
+                previous_end,
+                receiver.window.window_start_sample(),
+                clock.samples_per_slot(),
+            );
+            warn!("RX interrupted for {blind_slots} slots. Calls and registrations continue");
+            for traffic in receiver.traffic.values_mut() {
+                traffic.interrupted(blind_slots);
+            }
+            receiver.registration.extend_deadlines(blind_slots);
             for owner in &mut receiver.dispatch_ownership {
                 owner.rx.reset();
-            }
-            for assignment in receiver
-                .registration
-                .discontinue("RX discontinuity interrupted registration")?
-            {
-                receiver.control.release(assignment);
             }
             if let Some(hub) = &receiver.operations {
                 hub.push(Telemetry::Gap);
@@ -1322,7 +1388,7 @@ fn receive_windows(
                 }
             }
         }
-        supervise_call_channels(receiver, clock.slots_elapsed());
+        supervise_call_channels(receiver, clock.slots_elapsed())?;
         for transfer in receiver.registration.take_cancelled_transfers() {
             receiver.control.cancel_transfer(transfer);
         }
@@ -1743,7 +1809,16 @@ fn respond_to_burst(
     Ok(outcome.assignment())
 }
 
-fn supervise_call_channels(receiver: &mut Receiver, now: u64) {
+fn blind_slots(previous_end: u64, start: u64, samples_per_slot: u32) -> u64 {
+    if previous_end == 0 {
+        return 0;
+    }
+    start
+        .saturating_sub(previous_end)
+        .div_ceil(u64::from(samples_per_slot))
+}
+
+fn supervise_call_channels(receiver: &mut Receiver, now: u64) -> Result<(), BtsError> {
     let lost = receiver
         .control
         .assignments()
@@ -1762,14 +1837,24 @@ fn supervise_call_channels(receiver: &mut Receiver, now: u64) {
         .copied()
         .collect::<Vec<_>>();
     for assignment in lost {
+        if receiver.registration.releasing(assignment) {
+            continue;
+        }
         warn!(
             "Radio link lost: no burst heard for {} s, releasing traffic channel={:#04X} random_reference={:#08X}",
             RADIO_LINK_TIMEOUT_SLOTS * crate::config::SLOT_PERIOD_MS / 1000,
             assignment.channel.channel_identifier,
             assignment.random_reference
         );
-        receiver.control.release(assignment);
+        let releasing = contain_store(
+            receiver.registration.radio_link_lost(assignment, now),
+            "radio link release",
+        )?;
+        if releasing != Some(true) {
+            receiver.control.release(assignment);
+        }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1925,6 +2010,15 @@ mod hardware_timing_tests {
     }
 
     #[test]
+    fn blind_time_covers_gaps_and_dropped_windows_but_not_startup() {
+        assert_eq!(blind_slots(0, 90_000, 15_000), 0);
+        assert_eq!(blind_slots(90_000, 90_000, 15_000), 0);
+        assert_eq!(blind_slots(90_000, 90_001, 15_000), 1);
+        assert_eq!(blind_slots(90_000, 90_000 + 3 * 90_000, 15_000), 18);
+        assert_eq!(blind_slots(90_000, 10_000, 15_000), 0);
+    }
+
+    #[test]
     fn dispatch_reception_keeps_the_grant_start_and_prunes_released_generations_after_the_window() {
         let mut control = ControlPlane::new(&config()).unwrap();
         let first = control.reserve_dispatch_for(1, 1, 12, 500).unwrap();
@@ -1951,6 +2045,18 @@ mod hardware_timing_tests {
         );
         assert_eq!(owners.len(), 1);
         assert_eq!(owners[0].reservation, next);
+    }
+
+    #[test]
+    fn a_clipped_burst_is_reported_as_an_overloaded_receiver() {
+        let sample = |level: f32| num_complex::Complex32::new(0.0, -level);
+        let mut level = ReceiveLevel::default();
+        level.observe(&[sample(0.9); 1000]);
+        level.observe(&[sample(1.0); ReceiveLevel::MIN_CLIPPED_SAMPLES - 1]);
+        assert!(!level.overloaded());
+        level.observe(&[sample(1.0)]);
+        assert!(level.overloaded());
+        assert_eq!(level.peak, 1.0);
     }
 
     #[test]

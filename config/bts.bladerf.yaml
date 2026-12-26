@@ -4,7 +4,7 @@ radio:
   tx_antenna: TXA
   rx_antenna: A_BALANCED
   tx_gain_db: 40
-  rx_gain_db: 30
+  rx_gain_db: 10
   sample_rate_hz: 800000
 
 cell:

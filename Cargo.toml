@@ -41,6 +41,9 @@ serde_yaml = "0.9"
 env_logger = "0.11"
 hound = "3"
 signal-hook = "0.3"
+thread-priority = "3.1.1"
+rustix = { version = "1", features = ["process"] }
+audio_thread_priority = { version = "0.38", default-features = false }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "fs"] }
 tokio-stream = { version = "0.1", features = ["sync", "net"] }

@@ -96,6 +96,13 @@ impl TrafficRx {
         now.saturating_sub(*self.last_heard.get_or_insert(now)) >= timeout
     }
 
+    pub fn interrupted(&mut self, slots: u64) {
+        self.assembler.reset();
+        if let Some(heard) = &mut self.last_heard {
+            *heard = heard.saturating_add(slots);
+        }
+    }
+
     pub fn has_speech(&self) -> bool {
         self.last_speech.is_some()
     }
@@ -631,6 +638,10 @@ mod tests {
         rx.hear(&burst, 150);
         assert!(!rx.link_lost(90 + TIMEOUT - 1, TIMEOUT));
         assert!(rx.link_lost(90 + TIMEOUT, TIMEOUT));
+        const BLIND_SLOTS: u64 = 1000;
+        rx.interrupted(BLIND_SLOTS);
+        assert!(!rx.link_lost(90 + BLIND_SLOTS + TIMEOUT - 1, TIMEOUT));
+        assert!(rx.link_lost(90 + BLIND_SLOTS + TIMEOUT, TIMEOUT));
     }
 
     #[test]

@@ -549,6 +549,17 @@ impl SmsController {
         }
         Ok(release)
     }
+    pub fn extend_deadlines(&mut self, slots: u64) {
+        for link in self.links.values_mut() {
+            link.deadline = link.deadline.saturating_add(slots);
+            if let Some(pending) = &mut link.pending {
+                pending.deadline = pending.deadline.saturating_add(slots);
+            }
+        }
+        for job in self.jobs.values_mut() {
+            job.next_page = job.next_page.saturating_add(slots);
+        }
+    }
     pub fn discontinue(&mut self, ledger: &mut Ledger) -> Result<(), BtsError> {
         for (_, link) in self.links.drain() {
             if let Some(job) = link.job
