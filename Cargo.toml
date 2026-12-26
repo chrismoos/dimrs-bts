@@ -25,7 +25,7 @@ authors = ["Chris Moos"]
 smpp-core = "0.1"
 interconnect-ptt = { git = "https://github.com/chrismoos/interconnect-ptt.git", rev = "ff6fc7f61c2c819287484a1ffdf09be671064b92" }
 uuid = { version = "1", features = ["v4", "serde"] }
-cdma-voice-gw = { git = "https://github.com/chrismoos/1xbts.git", rev = "c78698f49b5c4db39d4eb8812f8472c3bce537ff" }
+cdma-voice-gw = { git = "https://github.com/chrismoos/1xbts.git", rev = "dc8aa9675d9ac858de8fe6c6a84451bf15c8a7ad" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 sdr-hal = { version = "0.3", default-features = false }
 clap = { version = "4", features = ["derive"] }

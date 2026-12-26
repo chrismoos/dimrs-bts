@@ -259,7 +259,7 @@ dependencies = [
 [[package]]
 name = "cdma-common"
 version = "0.1.0"
-source = "git+https://github.com/chrismoos/1xbts.git?rev=c78698f49b5c4db39d4eb8812f8472c3bce537ff#c78698f49b5c4db39d4eb8812f8472c3bce537ff"
+source = "git+https://github.com/chrismoos/1xbts.git?rev=dc8aa9675d9ac858de8fe6c6a84451bf15c8a7ad#dc8aa9675d9ac858de8fe6c6a84451bf15c8a7ad"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -267,7 +267,7 @@ dependencies = [
  "iana-time-zone",
  "log",
  "num-complex",
- "sdr-hal 0.1.0",
+ "sdr-hal",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
@@ -278,7 +278,7 @@ dependencies = [
 [[package]]
 name = "cdma-voice"
 version = "0.1.0"
-source = "git+https://github.com/chrismoos/1xbts.git?rev=c78698f49b5c4db39d4eb8812f8472c3bce537ff#c78698f49b5c4db39d4eb8812f8472c3bce537ff"
+source = "git+https://github.com/chrismoos/1xbts.git?rev=dc8aa9675d9ac858de8fe6c6a84451bf15c8a7ad#dc8aa9675d9ac858de8fe6c6a84451bf15c8a7ad"
 dependencies = [
  "cc",
  "hound",
@@ -288,7 +288,7 @@ dependencies = [
 [[package]]
 name = "cdma-voice-gw"
 version = "0.1.0"
-source = "git+https://github.com/chrismoos/1xbts.git?rev=c78698f49b5c4db39d4eb8812f8472c3bce537ff#c78698f49b5c4db39d4eb8812f8472c3bce537ff"
+source = "git+https://github.com/chrismoos/1xbts.git?rev=dc8aa9675d9ac858de8fe6c6a84451bf15c8a7ad#dc8aa9675d9ac858de8fe6c6a84451bf15c8a7ad"
 dependencies = [
  "async-trait",
  "cdma-common",
@@ -600,7 +600,7 @@ dependencies = [
  "rusqlite",
  "rustfft",
  "rustix",
- "sdr-hal 0.3.1",
+ "sdr-hal",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -680,7 +680,7 @@ dependencies = [
  "dimrs-phy",
  "log",
  "num-complex",
- "sdr-hal 0.3.1",
+ "sdr-hal",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
@@ -699,7 +699,7 @@ dependencies = [
  "dimrs-vocoder",
  "hound",
  "num-complex",
- "sdr-hal 0.3.1",
+ "sdr-hal",
  "serde",
  "serde_json",
 ]
@@ -1451,7 +1451,7 @@ dependencies = [
 [[package]]
 name = "libre"
 version = "0.1.0"
-source = "git+https://github.com/chrismoos/1xbts.git?rev=c78698f49b5c4db39d4eb8812f8472c3bce537ff#c78698f49b5c4db39d4eb8812f8472c3bce537ff"
+source = "git+https://github.com/chrismoos/1xbts.git?rev=dc8aa9675d9ac858de8fe6c6a84451bf15c8a7ad#dc8aa9675d9ac858de8fe6c6a84451bf15c8a7ad"
 dependencies = [
  "libc",
  "libre-sys",
@@ -1461,7 +1461,7 @@ dependencies = [
 [[package]]
 name = "libre-sys"
 version = "0.1.0"
-source = "git+https://github.com/chrismoos/1xbts.git?rev=c78698f49b5c4db39d4eb8812f8472c3bce537ff#c78698f49b5c4db39d4eb8812f8472c3bce537ff"
+source = "git+https://github.com/chrismoos/1xbts.git?rev=dc8aa9675d9ac858de8fe6c6a84451bf15c8a7ad#dc8aa9675d9ac858de8fe6c6a84451bf15c8a7ad"
 dependencies = [
  "bindgen",
  "cc",
@@ -2255,17 +2255,6 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
-
-[[package]]
-name = "sdr-hal"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24d677b1bada15f029896649b7179806fc1bcb04a588d3eff72b39c2b69adfcb"
-dependencies = [
- "log",
- "num-complex",
- "serde",
-]
 
 [[package]]
 name = "sdr-hal"

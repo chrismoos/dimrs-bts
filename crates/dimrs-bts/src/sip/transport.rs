@@ -318,6 +318,7 @@ impl State {
                     caller_number: caller,
                     service_option: 0,
                     air_codec: air_codec(self.rate) as i32,
+                    ..Default::default()
                 }))?;
                 audio
                     .dtmf
@@ -471,7 +472,7 @@ impl State {
             Some(GatewayEvent::InboundCancel(call)) => {
                 self.finish(&call.session_id, crate::sip::status::REQUEST_TERMINATED)?
             }
-            None => {}
+            Some(GatewayEvent::RemoteHold(_) | GatewayEvent::MessageWaiting(_)) | None => {}
         }
         Ok(())
     }
